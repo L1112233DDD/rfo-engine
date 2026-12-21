@@ -1,0 +1,3 @@
+name = "player_radar"
+server_scripts = ["server/main.lua"]
+client_scripts = ["client/radar.lua"]

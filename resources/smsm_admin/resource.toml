@@ -1,0 +1,3 @@
+name = "smsm_admin"
+server_scripts = ["server/main.lua"]
+client_scripts = ["client/menu.lua"]

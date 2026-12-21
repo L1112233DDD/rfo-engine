@@ -1,0 +1,135 @@
+﻿# RFO Engine config
+# Extracted from: D:\63ahg-rflop
+# Scan date: 2026-12-21
+
+game_root = 'D:\63ahg-rflop\Game'
+engine_root = 'D:\63ahg-rflop\Engine'
+game_exe = 'D:\63ahg-rflop\Game\game_scarlett_master.exe'
+engine_exe = 'D:\63ahg-rflop\Engine\bin\GTA VI.exe'
+smsm_loader = 'D:\63ahg-rflop\Game\SMSM_Loader.exe'
+bindings_ini = 'D:\63ahg-rflop\Game\bindings.ini'
+controls_ini = 'D:\63ahg-rflop\Engine\controls.ini'
+optiscaler_ini = 'D:\63ahg-rflop\Engine\bin\OptiScaler.ini'
+server_addr = '127.0.0.1:30120'
+player_name = 'Player'
+auto_inject_bridge = true
+# Remove ambient traffic and pedestrians while connected to a server.
+suppress_ambient = true
+
+extra_dlls = [
+  'D:\63ahg-rflop\Game\oden_modmenu.dll',
+]
+
+[extracted.identity]
+display_name = "Grand Theft Auto VI"
+publisher_display = "Rockstar Games"
+identity_name = "RockstarGamesInc.28872443D20A7"
+identity_publisher = "CN=3164F9C2-2C28-4832-BBE3-A642A4EF0054"
+identity_version = "1.0.2.1"
+title_id = "7952987A"
+store_id = "9NL3WWNZLZZN"
+msa_app_id = "000000004060F900"
+config_version = "1"
+
+[extracted.executable]
+name = "game_scarlett_master.exe"
+id = "GTAO"
+target_device_family = "Scarlett"
+path = 'D:\63ahg-rflop\Game\game_scarlett_master.exe'
+bytes = 120181760
+
+[extracted.engine]
+engine_exe = 'D:\63ahg-rflop\Engine\bin\GTA VI.exe'
+engine_exe_bytes = 18104320
+launcher_log = 'D:\63ahg-rflop\Engine\logs\launcher.log'
+play_log = 'D:\63ahg-rflop\Engine\logs\play.log'
+default_console_profile = "series-s"
+default_frame_rate = 60
+default_cache_dir = 'E:\GTA VI\Engine\cache'
+default_data_dir = 'E:\GTA VI\Engine\data'
+
+[extracted.storage]
+persistent_local_storage_mb = 2048
+smt_enabled = true
+xbox_lockhart_title_memory = "Advanced"
+xbox_anaconda_title_memory = "Advanced"
+
+[extracted.mods]
+smsm_loader = 'D:\63ahg-rflop\Game\SMSM_Loader.exe'
+smsm_arabic_inject_bat = 'D:\63ahg-rflop\Game\SMSM_Run_Arabic_Injector.bat'
+smsm_arabic_inject_exe = 'D:\63ahg-rflop\Game\Arabic\gta6-arabic-inject.exe'
+smsm_arabic_dll = 'D:\63ahg-rflop\Game\Arabic\gta6-arabic.dll'
+oden_modmenu_game = 'D:\63ahg-rflop\Game\oden_modmenu.dll'
+oden_modmenu_engine = 'D:\63ahg-rflop\Engine\bin\oden_modmenu.dll'
+optiscaler_ini = 'D:\63ahg-rflop\Engine\bin\OptiScaler.ini'
+
+[extracted.rpf_archives]
+files = [
+  "anim.rpf",
+  "appdata0.rpf",
+  "audio.rpf",
+  "common.rpf",
+  "data.rpf",
+  "levels.rpf",
+  "movies.rpf",
+  "navmeshes.rpf",
+  "packs.rpf",
+  "script.rpf",
+  "shaders.rpf",
+  "textures.rpf",
+]
+
+[extracted.bindings]
+# From D:\63ahg-rflop\Game\bindings.ini
+enabled = 1
+sensitivity = 0.135
+native_aim = 1
+aim_sensitivity = 0.0013
+invert_y = 0
+menu_mouse = 1
+prompts = "keys"
+keyboard_driving = 1
+vehicle_auto_center = "on"
+native_actions = 1
+auto_pad_layout = 1
+wheel_weapon_switch = 1
+headlights = "H"
+quick_throw = "G"
+switch_shoulder = "X"
+dive = "Ctrl"
+vehicle_aim = "Mouse2"
+horn = "N"
+handbrake = "Space"
+aircraft_yaw_left = "Q"
+aircraft_yaw_right = "LCtrl"
+aircraft_pitch_forward = "Shift"
+aircraft_pitch_back = "Ctrl"
+aircraft_gear = "G"
+focus = "CapsLock, Mouse4"
+right_stick_mouse = "Alt"
+move_up = "W"
+move_down = "S"
+move_left = "A"
+move_right = "D"
+sprint = "none"
+sprint_mode = "tap"
+rt = "Mouse1"
+lt = "Mouse2"
+a = "Shift, Enter"
+b = "R, Backspace"
+x = "Space, X"
+y = "F"
+lb = "Tab"
+rb = "Q, Mouse5"
+ls = "LCtrl"
+rs = "C, Mouse3"
+menu = "Esc"
+view = "V"
+dpad_up = "Up"
+dpad_down = "Down"
+dpad_left = "Left"
+dpad_right = "E, Right"
+look_up = "I"
+look_down = "K"
+look_left = "J"
+look_right = "L"

@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RFO Engine — لوحة السيرفر والرادار الحي</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="container">
+    <header class="topbar">
+      <div class="brand">
+        <span class="dot"></span>
+        <h1>RFO ENGINE <small>EU • Milan</small></h1>
+      </div>
+      <div class="badges">
+        <span class="badge" id="db-badge">MariaDB: ...</span>
+        <span class="badge" id="lua-badge">Lua 5.4: ...</span>
+        <span class="badge" id="lm-badge">المعالم: ...</span>
+        <span class="badge" id="uptime-badge">Uptime: 0s</span>
+        <a href="/admin" class="badge ok link">لوحة الأدمن (txAdmin)</a>
+      </div>
+    </header>
+
+    <section class="stats">
+      <div class="card">
+        <div class="label">اللاعبون المتصلون</div>
+        <div class="value" id="player-count">0 / 32</div>
+      </div>
+      <div class="card">
+        <div class="label">عنوان الاتصال</div>
+        <div class="value mono">port 30120</div>
+      </div>
+      <div class="card">
+        <div class="label">معدل التحديث</div>
+        <div class="value" id="tick-rate">30 Hz</div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>رادار خريطة ليونيدا الحي (1,414 معلم مستخرج)</h2>
+      <div class="radar-wrap">
+        <canvas id="radar" width="960" height="520"></canvas>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>اللاعبون في الجلسة والإحداثيات الحية</h2>
+      <div class="table-wrap"><table>
+        <thead>
+          <tr>
+            <th>الاسم</th>
+            <th>الحالة</th>
+            <th>الإحداثيات (X, Y, Z)</th>
+            <th>أقرب موقع في الخريطة</th>
+            <th>الاتجاه</th>
+            <th>الصحة</th>
+          </tr>
+        </thead>
+        <tbody id="players-body">
+          <tr><td colspan="6" class="empty">لا يوجد لاعبون متصلون حالياً</td></tr>
+        </tbody>
+      </table></div>
+    </section>
+
+    <section class="panel">
+      <h2>سكربتات Lua 5.4 المحمّلة</h2>
+      <ul id="scripts-list" class="scripts"></ul>
+    </section>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>

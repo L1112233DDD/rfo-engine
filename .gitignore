@@ -1,0 +1,16 @@
+/target/
+/dist/
+/friend-update/
+*.zip
+*.dll
+*.exe
+*.asi
+*.bak
+*.log
+*.key
+*.env
+/config/rfo.toml
+rfo.toml
+*.sql
+/config/world_coordinates.json
+/server/src/patch.txt

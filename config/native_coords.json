@@ -1,0 +1,57 @@
+{
+  "target": "game_scarlett_master.exe v1.0.2.1",
+  "source_sdk": "D:\\63ahg-rflop\\Game\\mods\\ViceHook.dll",
+  "abi": {
+    "entity_handle": "128-bit { lo: u64, hi: u64 } pushed as two nativePush64 calls",
+    "vector3_return": "packed [f32; 3] (12 bytes) at nativeCall() pointer",
+    "float_return": "f32 at nativeCall() pointer",
+    "int_bool_return": "i32 at nativeCall() pointer"
+  },
+  "natives": {
+    "PLAYER_PED_ID": {
+      "hash": "0x6471f11ff69d8a77",
+      "args": "",
+      "ret": "Entity128"
+    },
+    "GET_PLAYER_PED": {
+      "hash": "0x2dfe46c8d8a0daa1",
+      "args": "i32",
+      "ret": "Entity128"
+    },
+    "GET_ENTITY_COORDS": {
+      "hash": "0x6c660bb25792a0f9",
+      "args": "Entity128, bool",
+      "ret": "Vector3"
+    },
+    "GET_ENTITY_HEADING": {
+      "hash": "0x91d0aaf83dcf226a",
+      "args": "Entity128",
+      "ret": "f32"
+    },
+    "GET_ENTITY_HEALTH": {
+      "hash": "0x158c3f087dc97878",
+      "args": "Entity128",
+      "ret": "i32"
+    },
+    "GET_ENTITY_MAX_HEALTH": {
+      "hash": "0x92e8f3c3ea28a89f",
+      "args": "Entity128",
+      "ret": "i32"
+    },
+    "IS_PED_IN_ANY_VEHICLE": {
+      "hash": "0xe2da35f466854298",
+      "args": "Entity128, bool, bool, bool",
+      "ret": "bool"
+    },
+    "IS_PLAYER_FREE_AIMING": {
+      "hash": "0xb41e31626c906982",
+      "args": "i32",
+      "ret": "bool"
+    },
+    "SET_ENTITY_COORDS": {
+      "hash": "0xf9f5fd94f97bc258",
+      "args": "Entity128, Vector3, bool, bool, bool, bool",
+      "ret": "void"
+    }
+  }
+}

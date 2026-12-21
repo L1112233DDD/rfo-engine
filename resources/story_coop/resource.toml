@@ -1,0 +1,4 @@
+name = "story_coop"
+description = "Co-op Story Mode Mission, Flow Graph, Objective, Environment & MariaDB Progression Sync"
+server_scripts = ["server/main.lua"]
+client_scripts = ["client/coop.lua"]

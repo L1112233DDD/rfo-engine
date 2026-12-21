@@ -1,0 +1,33 @@
+﻿[package]
+name = "rfo-launcher"
+version.workspace = true
+edition.workspace = true
+default-run = "rfo-launcher"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+rfo-shared = { path = "../shared" }
+eframe = { version = "0.27", default-features = true }
+egui = "0.27"
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+ed25519-dalek = "2.1"
+sha2 = "0.10"
+semver = "1"
+getrandom = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_Security",
+    "Win32_System_Diagnostics_Debug"
+] }

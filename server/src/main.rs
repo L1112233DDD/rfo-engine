@@ -1,0 +1,1676 @@
+﻿mod admin;
+mod db;
+mod guard;
+mod lua_rt;
+mod web;
+
+use admin::{AdminPlayer, AdminState};
+use anyhow::{Context, Result};
+use db::Database;
+use guard::{is_valid_scalar, is_valid_vec3, is_valid_velocity, MoveBudget};
+use lua_rt::{
+    DirectSenderMap, LuaRuntime, SyncKvDirty, SyncKvStore, SyncLogQueue, SyncPlayerMap,
+    SyncRoleMap, SyncTeleportGrace,
+};
+use rfo_shared::{
+    decode, decode_udp_client, encode, encode_udp_pong, encode_udp_snapshot_chunks, now_ms,
+    parse_addr, ClientMsg, EntityState, InputCmd, NetPlayer, PeerExtState, PlayerState,
+    QuantizedState, ServerMsg, Snapshot, UdpClientMsg, Vec3, WorldEnvState, DEFAULT_SERVER_PORT,
+    HEARTBEAT_SECS, MAX_PLAYERS, PROTOCOL_VERSION, SNAPSHOT_HISTORY, TICK_HZ, TIMEOUT_SECS,
+};
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::{broadcast, mpsc, Mutex, Semaphore};
+use tracing::{error, info, warn};
+use uuid::Uuid;
+
+type Tx = broadcast::Sender<Vec<u8>>;
+type UdpTokenMap = Arc<StdMutex<HashMap<u128, (Uuid, IpAddr, Arc<AtomicU64>)>>>;
+
+/// Simultaneous TCP connections (players + pending handshakes).
+const MAX_CONNECTIONS: usize = MAX_PLAYERS * 2;
+const MAX_FRAME_BYTES: usize = 1024 * 512;
+const MAX_HELLO_BYTES: usize = 8 * 1024;
+const PAYLOAD_TIMEOUT: Duration = Duration::from_secs(10);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone)]
+struct RateBucket {
+    tokens: f32,
+    capacity: f32,
+    refill_per_ms: f32,
+    last_ms: u64,
+}
+
+impl RateBucket {
+    fn new(capacity: f32, per_sec: f32, now: u64) -> Self {
+        Self {
+            tokens: capacity,
+            capacity,
+            refill_per_ms: per_sec / 1000.0,
+            last_ms: now,
+        }
+    }
+
+    fn allow(&mut self, now: u64) -> bool {
+        let dt = now.saturating_sub(self.last_ms) as f32;
+        self.last_ms = now;
+        self.tokens = (self.tokens + dt * self.refill_per_ms).min(self.capacity);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Peer {
+    id: Uuid,
+    name: String,
+    addr: SocketAddr,
+    role: String,
+    auth_token: String,
+    udp_token: u128,
+    udp_addr: Option<SocketAddr>,
+    udp_active_ms: Arc<AtomicU64>,
+    /// Last accepted UDP State/Input: proof the client also receives our UDP.
+    udp_state_ms: Arc<AtomicU64>,
+    last_udp_seq: u32,
+    last_udp_input_seq: u32,
+    last_udp_ent_seq: HashMap<u64, u32>,
+    state: PlayerState,
+    last_seen_ms: u64,
+    move_budget: MoveBudget,
+    last_ac_log_ms: u64,
+    /// Bitmask of client-triggered teleport graces already used on this connection.
+    self_grace_used: u8,
+    warned_stale: bool,
+    rl_state: RateBucket,
+    rl_chat: RateBucket,
+    rl_action: RateBucket,
+    rl_lua: RateBucket,
+    rl_entity: RateBucket,
+}
+type Peers = Arc<Mutex<HashMap<Uuid, Peer>>>;
+
+fn parse_persisted_world_env(s: &str) -> Option<WorldEnvState> {
+    let mut parts = s.split('|');
+    let hour = parts.next()?.parse::<u8>().ok()?.min(23);
+    let minute = parts.next()?.parse::<u8>().ok()?.min(59);
+    let weather = parts.next()?.parse::<u32>().ok()?;
+    Some(WorldEnvState {
+        valid: true,
+        hour,
+        minute,
+        weather,
+    })
+}
+
+#[derive(Debug, Default)]
+struct World {
+    tick: u32,
+    entities: HashMap<u64, EntityState>,
+    entity_last_ms: HashMap<u64, u64>,
+    entity_dmg_guard_ms: HashMap<u64, u64>,
+    next_entity_id: u64,
+    snapshots: VecDeque<Snapshot>,
+    world_env: WorldEnvState,
+    env_authority: Option<Uuid>,
+}
+type SharedWorld = Arc<Mutex<World>>;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "rfo_server=info".into()))
+        .init();
+
+    let bind = std::env::args().nth(1).unwrap_or_else(|| format!("0.0.0.0:{DEFAULT_SERVER_PORT}"));
+    let addr = parse_addr(&bind).context("invalid bind address")?;
+    let listener = TcpListener::bind(addr).await.context("tcp bind failed")?;
+    let udp_sock = Arc::new(UdpSocket::bind(addr).await.context("udp bind failed")?);
+    let udp_port = udp_sock.local_addr().map(|a| a.port()).unwrap_or(addr.port());
+    info!("RFO server v2 listening on TCP+UDP {addr} tick={TICK_HZ}Hz max={MAX_PLAYERS} proto={PROTOCOL_VERSION}");
+
+    let peers: Peers = Arc::new(Mutex::new(HashMap::new()));
+    let udp_tokens: UdpTokenMap = Arc::new(StdMutex::new(HashMap::new()));
+    let online_admin: Arc<Mutex<HashMap<Uuid, AdminPlayer>>> = Arc::new(Mutex::new(HashMap::new()));
+    let player_count = Arc::new(AtomicUsize::new(0));
+    let world: SharedWorld = Arc::new(Mutex::new(World { next_entity_id: 1, ..Default::default() }));
+    let (tx, _rx) = broadcast::channel::<Vec<u8>>(1024);
+    let (tx_snap, _rx_snap) = broadcast::channel::<Vec<u8>>(512);
+
+    let db = Database::connect_from_env().await;
+    let initial_kv = db.load_all_kv().await;
+    if let Some(saved_env) = initial_kv.get("world:env").and_then(|s| parse_persisted_world_env(s)) {
+        world.lock().await.world_env = saved_env;
+        info!(
+            "Restored persisted world_env from MariaDB: {:02}:{:02} weather=0x{:X}",
+            saved_env.hour, saved_env.minute, saved_env.weather
+        );
+    }
+    let role_cache: SyncRoleMap = Arc::new(StdMutex::new(HashMap::new()));
+    let direct_txs: DirectSenderMap = Arc::new(StdMutex::new(HashMap::new()));
+    let sync_players: SyncPlayerMap = Arc::new(StdMutex::new(HashMap::new()));
+    let lua_logs: SyncLogQueue = Arc::new(StdMutex::new(VecDeque::with_capacity(128)));
+    let kv_store: SyncKvStore = Arc::new(StdMutex::new(initial_kv));
+    let kv_dirty: SyncKvDirty = Arc::new(StdMutex::new(HashMap::new()));
+    let teleport_grace: SyncTeleportGrace = Arc::new(StdMutex::new(HashMap::new()));
+    let lua = LuaRuntime::load_from_dir(
+        Path::new("resources"),
+        tx.clone(),
+        direct_txs.clone(),
+        role_cache.clone(),
+        sync_players.clone(),
+        lua_logs.clone(),
+        kv_store.clone(),
+        kv_dirty.clone(),
+        teleport_grace.clone(),
+        player_count.clone(),
+    );
+    let admin_pass = std::env::var("RFO_ADMIN_PASS").unwrap_or_else(|_| Uuid::new_v4().to_string());
+    if std::env::var("RFO_ADMIN_PASS").is_err() {
+        warn!("RFO_ADMIN_PASS not set; generated ephemeral admin password for this session");
+    }
+
+    let admin = AdminState {
+        db: db.clone(),
+        lua: lua.clone(),
+        tx: tx.clone(),
+        player_count: player_count.clone(),
+        online: online_admin.clone(),
+        role_cache,
+        sync_players,
+        lua_logs,
+        kv_store,
+        kv_dirty,
+        direct_txs,
+        kicked: Arc::new(Mutex::new(HashMap::new())),
+        teleport_grace,
+        logs: Arc::new(Mutex::new(VecDeque::with_capacity(256))),
+        tokens: Arc::new(Mutex::new(HashMap::new())),
+        login_attempts: Arc::new(Mutex::new(HashMap::new())),
+        admin_pass,
+        started_at: Instant::now(),
+    };
+    admin.push_log(format!("RFO server v2 started on {addr} (tick={TICK_HZ}Hz)")).await;
+
+    let web_bind = std::env::var("RFO_WEB_BIND").unwrap_or_else(|_| "0.0.0.0:30121".to_string());
+    tokio::spawn(web::serve_web_dashboard(web_bind, admin.clone()));
+
+    // High-priority low-latency binary UDP gameplay server (:30120/udp)
+    {
+        let udp_rx_sock = udp_sock.clone();
+        let peers_udp = peers.clone();
+        let admin_udp = admin.clone();
+        let world_udp = world.clone();
+        let tokens_udp = udp_tokens.clone();
+        tokio::spawn(async move {
+            run_udp_server(udp_rx_sock, peers_udp, admin_udp, world_udp, tokens_udp).await;
+        });
+    }
+
+    let peers_tick = peers.clone();
+    let admin_tick = admin.clone();
+    let world_tick = world.clone();
+    let tx_tick = tx.clone();
+    let tx_snap_tick = tx_snap.clone();
+    let udp_tick = udp_sock.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_micros(1_000_000 / TICK_HZ as u64));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            if let Err(e) = tick_world(&peers_tick, &admin_tick, &world_tick, &tx_tick, &tx_snap_tick, &udp_tick).await {
+                warn!("tick error: {e:#}");
+            }
+        }
+    });
+
+    let admin_lua_tick = admin.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
+        loop {
+            interval.tick().await;
+            admin_lua_tick.lua.on_tick(now_ms());
+            let pending_logs: Vec<String> = admin_lua_tick
+                .lua_logs
+                .lock()
+                .map(|mut q| q.drain(..).collect())
+                .unwrap_or_default();
+            for line in pending_logs {
+                admin_lua_tick.push_log(line).await;
+            }
+            let dirty_kvs: Vec<(String, String)> = admin_lua_tick
+                .kv_dirty
+                .lock()
+                .map(|mut d| d.drain().collect())
+                .unwrap_or_default();
+            for (k, v) in dirty_kvs {
+                admin_lua_tick.db.save_kv(&k, &v).await;
+            }
+        }
+    });
+
+    let peers_reap = peers.clone();
+    let admin_reap = admin.clone();
+    let tx_reap = tx.clone();
+    let tokens_reap = udp_tokens.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(HEARTBEAT_SECS)).await;
+            reap_stale(&peers_reap, &admin_reap, &tx_reap, &tokens_reap).await;
+        }
+    });
+
+    let conn_limiter = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    loop {
+        let (socket, peer_addr) = match listener.accept().await {
+            Ok(v) => v,
+            Err(e) => {
+                error!("accept: {e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let Ok(permit) = conn_limiter.clone().try_acquire_owned() else {
+            warn!("connection cap {MAX_CONNECTIONS} reached, dropping {peer_addr}");
+            continue;
+        };
+        info!("incoming {peer_addr}");
+        let peers = peers.clone();
+        let admin = admin.clone();
+        let world = world.clone();
+        let tx = tx.clone();
+        let tx_snap = tx_snap.clone();
+        let udp_tokens = udp_tokens.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            if let Err(e) = handle_client(socket, peer_addr, udp_port, peers, udp_tokens, admin, world, tx, tx_snap).await {
+                warn!("{peer_addr}: {e:#}");
+            }
+        });
+    }
+}
+
+async fn run_udp_server(
+    udp_sock: Arc<UdpSocket>,
+    peers: Peers,
+    admin: AdminState,
+    world: SharedWorld,
+    udp_tokens: UdpTokenMap,
+) {
+    let mut buf = [0u8; 2048];
+    loop {
+        let Ok((len, src_addr)) = udp_sock.recv_from(&mut buf).await else {
+            continue;
+        };
+        if len < 21 {
+            continue;
+        }
+        let Ok(msg) = decode_udp_client(&buf[..len]) else {
+            continue;
+        };
+        let now = now_ms();
+        let token = match &msg {
+            UdpClientMsg::Ping { udp_token, .. }
+            | UdpClientMsg::State { udp_token, .. }
+            | UdpClientMsg::Input { udp_token, .. }
+            | UdpClientMsg::EntityUpdate { udp_token, .. } => *udp_token,
+        };
+        let auth = udp_tokens.lock().ok().and_then(|m| m.get(&token).cloned());
+        let Some((peer_id, peer_ip, active_atom)) = auth else {
+            continue;
+        };
+        if !guard::same_ip(src_addr.ip(), peer_ip) {
+            continue;
+        }
+        active_atom.store(now, Ordering::Relaxed);
+        match msg {
+            UdpClientMsg::Ping { client_time_us, .. } => {
+                // Zero-lock bare-metal Pong response for minimum physical wire latency!
+                let pong = encode_udp_pong(client_time_us, now);
+                let _ = udp_sock.send_to(&pong, src_addr).await;
+                if let Ok(mut map) = peers.try_lock() {
+                    if let Some(p) = map.get_mut(&peer_id) {
+                        p.last_seen_ms = now;
+                        p.warned_stale = false;
+                        p.udp_addr = Some(src_addr);
+                    }
+                }
+            }
+            UdpClientMsg::State {
+                seq,
+                pos,
+                heading,
+                health,
+                in_vehicle,
+                aiming,
+                ext,
+                env,
+                ..
+            } => {
+                apply_peer_state(
+                    peer_id,
+                    Some((src_addr, seq)),
+                    pos,
+                    heading,
+                    health,
+                    in_vehicle,
+                    aiming,
+                    seq,
+                    ext,
+                    env,
+                    &peers,
+                    &admin,
+                    &world,
+                )
+                .await;
+            }
+            UdpClientMsg::Input { cmd, .. } => {
+                apply_peer_input(peer_id, Some(src_addr), cmd, &peers).await;
+            }
+            UdpClientMsg::EntityUpdate {
+                seq,
+                net_id,
+                pos,
+                vel,
+                heading,
+                health,
+                weapon_hash,
+                action_flags,
+                target_peer,
+                ..
+            } => {
+                apply_entity_update(
+                    peer_id,
+                    Some((src_addr, seq)),
+                    net_id,
+                    pos,
+                    vel,
+                    heading,
+                    health,
+                    weapon_hash,
+                    action_flags,
+                    target_peer,
+                    &peers,
+                    &world,
+                )
+                .await;
+            }
+        }
+    }
+}
+
+async fn tick_world(
+    peers: &Peers,
+    admin: &AdminState,
+    world: &SharedWorld,
+    tx_ctrl: &Tx,
+    tx_snap: &Tx,
+    udp_sock: &Arc<UdpSocket>,
+) -> Result<()> {
+    let mut despawned_ids: Vec<u64> = Vec::new();
+    let mut udp_targets: Vec<SocketAddr> = Vec::new();
+    let mut has_tcp_fallback_peers = false;
+    let server_time_ms = now_ms();
+    let (players, peer_ids, in_map_peers) = {
+        let mut map = peers.lock().await;
+        admin.player_count.store(map.len(), Ordering::Relaxed);
+        {
+            let mut omap = admin.online.lock().await;
+            omap.clear();
+            let mut sp_guard = admin.sync_players.lock().ok();
+            if let Some(ref mut sp) = sp_guard {
+                sp.clear();
+            }
+            let rcache = admin.role_cache.lock().ok();
+            for (k, v) in map.iter_mut() {
+                if let Some(live_role) = rcache.as_ref().and_then(|rc| rc.get(k).cloned()) {
+                    v.role = live_role;
+                }
+                let last_u = v.udp_active_ms.load(Ordering::Relaxed);
+                if let Some(uaddr) = v.udp_addr {
+                    if last_u > 0 && server_time_ms.saturating_sub(last_u) <= 4500 {
+                        v.last_seen_ms = v.last_seen_ms.max(last_u);
+                        udp_targets.push(uaddr);
+                    }
+                }
+                if guard::tcp_snapshot_needed(v.udp_state_ms.load(Ordering::Relaxed), server_time_ms) {
+                    has_tcp_fallback_peers = true;
+                }
+                if let Some(ref mut sp) = sp_guard {
+                    sp.insert(*k, v.state.clone());
+                }
+                omap.insert(
+                    *k,
+                    AdminPlayer {
+                        id: v.id,
+                        name: v.name.clone(),
+                        ip: v.addr.ip().to_string(),
+                        role: v.role.clone(),
+                        state: v.state.clone(),
+                    },
+                );
+            }
+        }
+        let players: Vec<NetPlayer> = map
+            .values()
+            .map(|p| NetPlayer {
+                id: p.id,
+                name: p.name.clone(),
+                q: QuantizedState::from_world(
+                    p.state.pos,
+                    p.state.heading,
+                    p.state.health,
+                    p.state.in_vehicle,
+                    p.state.aiming,
+                ),
+                last_input_seq: p.state.last_input_seq,
+                ext: p.state.ext.clone(),
+            })
+            .collect();
+        let peer_ids: Vec<Uuid> = map.keys().copied().collect();
+        let in_map_peers: Vec<(Uuid, Vec3)> = map
+            .values()
+            .filter(|p| p.state.pos.x.abs() > 1.0 || p.state.pos.y.abs() > 1.0)
+            .map(|p| (p.id, p.state.pos))
+            .collect();
+        (players, peer_ids, in_map_peers)
+    };
+    let snap = {
+        let mut w = world.lock().await;
+        w.tick = w.tick.wrapping_add(1);
+        let tick = w.tick;
+        if let Some(auth_id) = w.env_authority {
+            if !peer_ids.contains(&auth_id) {
+                w.env_authority = None;
+            }
+        }
+
+        // FiveM-style 1Hz Network Entity Ownership Migration & Stale NPC Garbage Collection
+        if tick % TICK_HZ == 0 && !w.entities.is_empty() {
+            let e_keys: Vec<u64> = w.entities.keys().copied().collect();
+            for nid in e_keys {
+                let last_ms = w.entity_last_ms.get(&nid).copied().unwrap_or(server_time_ms);
+                let age_ms = server_time_ms.saturating_sub(last_ms);
+                let Some(ent) = w.entities.get_mut(&nid) else { continue };
+                let epos = ent.pos;
+                let ent_dead = ent.health <= 0.0;
+                let owner_valid = ent.owner.map_or(false, |oid| {
+                    in_map_peers
+                        .iter()
+                        .any(|(pid, ppos)| *pid == oid && ppos.dist2(epos) <= 225.0 * 225.0)
+                });
+                let mut refreshed = false;
+                if !owner_valid {
+                    let mut best: Option<(Uuid, f32)> = None;
+                    for &(pid, ppos) in &in_map_peers {
+                        let d2 = ppos.dist2(epos);
+                        if d2 <= 185.0 * 185.0 && best.map_or(true, |(_, bd2)| d2 < bd2) {
+                            best = Some((pid, d2));
+                        }
+                    }
+                    if let Some((new_owner, _)) = best {
+                        ent.owner = Some(new_owner);
+                        refreshed = true;
+                    } else if in_map_peers.is_empty() || age_ms > 10_000 {
+                        despawned_ids.push(nid);
+                        continue;
+                    }
+                }
+                if refreshed {
+                    w.entity_last_ms.insert(nid, server_time_ms);
+                }
+                let dead_timeout = ent_dead && age_ms > 18_000;
+                if age_ms > 25_000 || dead_timeout {
+                    despawned_ids.push(nid);
+                }
+            }
+            for &nid in &despawned_ids {
+                w.entities.remove(&nid);
+                w.entity_last_ms.remove(&nid);
+                w.entity_dmg_guard_ms.remove(&nid);
+            }
+        }
+
+        let entities: Vec<EntityState> = w.entities.values().cloned().collect();
+        let snap = Snapshot {
+            tick,
+            server_time_ms,
+            players,
+            entities,
+            your_last_input_seq: 0,
+            world_env: w.world_env,
+        };
+        w.snapshots.push_back(snap.clone());
+        while w.snapshots.len() > SNAPSHOT_HISTORY {
+            w.snapshots.pop_front();
+        }
+        snap
+    };
+    for nid in despawned_ids {
+        let _ = tx_ctrl.send(encode(&ServerMsg::EntityDespawn { net_id: nid })?);
+    }
+    if !udp_targets.is_empty() {
+        let chunks = encode_udp_snapshot_chunks(&snap);
+        for uaddr in &udp_targets {
+            for pkt in &chunks {
+                let _ = udp_sock.send_to(pkt, uaddr).await;
+            }
+        }
+    }
+    if has_tcp_fallback_peers {
+        let _ = tx_snap.send(encode(&ServerMsg::Snapshot(snap))?);
+    }
+    Ok(())
+}
+
+async fn reap_stale(peers: &Peers, admin: &AdminState, tx: &Tx, udp_tokens: &UdpTokenMap) {
+    let mut warn_list: Vec<(Uuid, String, u64)> = Vec::new();
+    let mut dead: Vec<(Uuid, String, u128)> = Vec::new();
+    let now = now_ms();
+    let warn_threshold_ms = (TIMEOUT_SECS * 1000) / 2;
+    {
+        let mut map = peers.lock().await;
+        map.retain(|_, p| {
+            let last_u = p.udp_active_ms.load(Ordering::Relaxed);
+            let effective_seen = p.last_seen_ms.max(last_u);
+            let silence_ms = now.saturating_sub(effective_seen);
+            let stale = silence_ms > TIMEOUT_SECS * 1000;
+            if stale {
+                dead.push((p.id, p.name.clone(), p.udp_token));
+            } else if silence_ms >= warn_threshold_ms && !p.warned_stale {
+                p.warned_stale = true;
+                warn_list.push((p.id, p.name.clone(), silence_ms / 1000));
+            }
+            !stale
+        });
+        admin.player_count.store(map.len(), Ordering::Relaxed);
+    }
+    for (wid, wname, secs) in warn_list {
+        warn!("heartbeat warning: {wname} ({wid}) silent for {secs}s — sending keepalive probe");
+        admin
+            .push_log(format!("[heartbeat-warn] {wname} silent for {secs}s (timeout at {TIMEOUT_SECS}s)"))
+            .await;
+        let _ = admin
+            .send_direct(
+                wid,
+                &ServerMsg::Pong {
+                    client_time_ms: now,
+                    server_time_ms: now,
+                },
+            )
+            .await;
+    }
+    if !dead.is_empty() {
+        for (id, _, utok) in &dead {
+            admin.online.lock().await.remove(id);
+            admin.kicked.lock().await.insert(*id, "Connection timed out".to_string());
+            if let Ok(mut utmap) = udp_tokens.lock() {
+                utmap.remove(utok);
+            }
+            if let Ok(mut dmap) = admin.direct_txs.lock() {
+                dmap.remove(id);
+            }
+            if let Ok(mut rmap) = admin.role_cache.lock() {
+                rmap.remove(id);
+            }
+            if let Ok(mut tg) = admin.teleport_grace.lock() {
+                tg.remove(id);
+            }
+        }
+    }
+    for (id, name, _) in dead {
+        info!("timeout {name} ({id})");
+        admin.push_log(format!("[-] {name} timed out")).await;
+        admin.db.record_leave(id).await;
+        admin.lua.on_player_leave(&id.to_string(), &name);
+        let _ = tx.send(encode(&ServerMsg::PlayerLeft { id, name }).unwrap());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_client(
+    socket: TcpStream,
+    addr: SocketAddr,
+    udp_port: u16,
+    peers: Peers,
+    udp_tokens: UdpTokenMap,
+    admin: AdminState,
+    world: SharedWorld,
+    tx: Tx,
+    tx_snap: Tx,
+) -> Result<()> {
+    socket.set_nodelay(true).ok();
+    let (mut reader, mut socket) = socket.into_split();
+    // 5-second strict pre-Hello timeout prevents idle socket / port-scanner task leaks!
+    let first = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut reader, MAX_HELLO_BYTES))
+        .await
+        .context("hello handshake timeout")??;
+    let (name, protocol, client_token) = match decode::<ClientMsg>(&first).context("invalid hello")? {
+        ClientMsg::Hello {
+            protocol,
+            name,
+            token,
+            ..
+        } => (sanitize_name(&name), protocol, token),
+        _ => anyhow::bail!("expected Hello"),
+    };
+    if protocol != PROTOCOL_VERSION {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(3),
+            write_frame(
+                &mut socket,
+                &encode(&ServerMsg::Rejected {
+                    reason: format!("protocol mismatch server={PROTOCOL_VERSION} client={protocol}"),
+                })?,
+            ),
+        )
+        .await;
+        anyhow::bail!("protocol mismatch");
+    }
+
+    let ip_str = addr.ip().to_string();
+    let ban = match admin.db.is_banned(&name, &ip_str).await {
+        Ok(b) => b.map(|reason| format!("Banned: {reason}")),
+        Err(e) => Some(e),
+    };
+    if let Some(reason) = ban {
+        admin.push_log(format!("[ban-block] {name} ({ip_str}): {reason}")).await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(3),
+            write_frame(
+                &mut socket,
+                &encode(&ServerMsg::Rejected {
+                    reason: reason.clone(),
+                })?,
+            ),
+        )
+        .await;
+        anyhow::bail!("banned player {name}");
+    }
+
+    let role = match admin.db.authenticate_and_get_role(&name, &client_token, &ip_str).await {
+        Ok(r) => r,
+        Err(deny_reason) => {
+            admin
+                .push_log(format!("[auth-block] Rejected '{name}' from {ip_str}: {deny_reason}"))
+                .await;
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                write_frame(
+                    &mut socket,
+                    &encode(&ServerMsg::Rejected {
+                        reason: deny_reason.clone(),
+                    })?,
+                ),
+            )
+            .await;
+            anyhow::bail!("auth denied for {name}: {deny_reason}");
+        }
+    };
+
+    let id = Uuid::new_v4();
+    let udp_token: u128 = Uuid::new_v4().as_u128();
+    let udp_active_ms = Arc::new(AtomicU64::new(0));
+    let udp_state_ms = Arc::new(AtomicU64::new(0));
+    let (direct_tx, mut direct_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+
+    // Perform capacity & duplicate-name check WITHOUT holding `peers` mutex across any network `.await`!
+    let mut reject_reason: Option<String> = None;
+    let mut ghost_to_kick: Option<Uuid> = None;
+    {
+        let mut map = peers.lock().await;
+        if let Some(existing) = map.values().find(|p| p.name.eq_ignore_ascii_case(&name)) {
+            let same_owner = existing.addr.ip() == addr.ip()
+                || (!client_token.is_empty()
+                    && !existing.auth_token.is_empty()
+                    && admin::constant_time_eq(existing.auth_token.as_bytes(), client_token.as_bytes()));
+            if same_owner {
+                ghost_to_kick = Some(existing.id);
+            } else {
+                reject_reason = Some("اسم اللاعب مستخدم حالياً في السيرفر".into());
+            }
+        }
+        if reject_reason.is_none() && ghost_to_kick.is_none() && map.len() >= MAX_PLAYERS {
+            reject_reason = Some("server full".into());
+        }
+        if reject_reason.is_none() {
+            if let Some(gid) = ghost_to_kick {
+                if let Some(old_p) = map.remove(&gid) {
+                    if let Ok(mut utm) = udp_tokens.lock() {
+                        utm.remove(&old_p.udp_token);
+                    }
+                }
+            }
+            let st = PlayerState {
+                id,
+                name: name.clone(),
+                pos: Default::default(),
+                heading: 0.0,
+                health: 100.0,
+                in_vehicle: false,
+                aiming: false,
+                last_tick: 0,
+                last_input_seq: 0,
+                ext: PeerExtState::default(),
+            };
+            let join_ms = now_ms();
+            map.insert(
+                id,
+                Peer {
+                    id,
+                    name: name.clone(),
+                    addr,
+                    role: role.clone(),
+                    auth_token: client_token,
+                    udp_token,
+                    udp_addr: None,
+                    udp_active_ms: udp_active_ms.clone(),
+                    udp_state_ms: udp_state_ms.clone(),
+                    last_udp_seq: 0,
+                    last_udp_input_seq: 0,
+                    last_udp_ent_seq: HashMap::new(),
+                    state: st.clone(),
+                    last_seen_ms: join_ms,
+                    move_budget: MoveBudget::default(),
+                    last_ac_log_ms: 0,
+                    self_grace_used: 0,
+                    warned_stale: false,
+                    rl_state: RateBucket::new(160.0, 120.0, join_ms),
+                    rl_chat: RateBucket::new(5.0, 1.0, join_ms),
+                    rl_action: RateBucket::new(12.0, 4.0, join_ms),
+                    rl_lua: RateBucket::new(60.0, 45.0, join_ms),
+                    rl_entity: RateBucket::new(180.0, 240.0, join_ms),
+                },
+            );
+            admin.player_count.store(map.len(), Ordering::Relaxed);
+            if let Ok(mut utm) = udp_tokens.lock() {
+                utm.insert(udp_token, (id, addr.ip(), udp_active_ms.clone()));
+            }
+            if let Ok(mut rmap) = admin.role_cache.lock() {
+                rmap.insert(id, role.clone());
+            }
+            if let Ok(mut dmap) = admin.direct_txs.lock() {
+                dmap.insert(id, direct_tx);
+            }
+            admin.online.lock().await.insert(
+                id,
+                AdminPlayer {
+                    id,
+                    name: name.clone(),
+                    ip: ip_str.clone(),
+                    role: role.clone(),
+                    state: st,
+                },
+            );
+        }
+    }
+
+    if let Some(gid) = ghost_to_kick {
+        admin.kicked.lock().await.insert(gid, "Reconnected from new session".into());
+    }
+    if let Some(reason) = reject_reason {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(3),
+            write_frame(&mut socket, &encode(&ServerMsg::Rejected { reason: reason.clone() })?),
+        )
+        .await;
+        anyhow::bail!("rejected: {reason}");
+    }
+
+    let mut rx_ctrl = tx.subscribe();
+    let mut rx_snap = tx_snap.subscribe();
+
+    admin.db.record_join(id, &name, &ip_str).await;
+    admin.lua.on_player_join(&id.to_string(), &name);
+    admin.push_log(format!("[+] {name} ({ip_str}) [role={role}] joined")).await;
+
+    let welcome = ServerMsg::Welcome {
+        id,
+        tick_hz: TICK_HZ,
+        max_players: MAX_PLAYERS,
+        server_time_ms: now_ms(),
+        udp_port,
+        udp_token: format!("{udp_token:032x}"),
+    };
+    let session = async {
+        write_frame(&mut socket, &encode(&welcome)?).await?;
+        write_frame(&mut socket, &encode(&ServerMsg::RoleAssigned { role: role.clone() })?).await?;
+        let client_scripts = admin.lua.client_scripts();
+        if !client_scripts.is_empty() {
+            write_frame(&mut socket, &encode(&ServerMsg::ClientResources { scripts: client_scripts })?).await?;
+        }
+        let _ = tx.send(encode(&ServerMsg::PlayerJoined {
+            id,
+            name: name.clone(),
+        })?);
+        info!("{name} ({id}) joined from {addr}");
+
+        // Framing lives in its own task: `read_exact` is not cancel-safe inside `select!`.
+        let (in_tx, mut in_rx) = mpsc::channel::<Result<Vec<u8>>>(64);
+        let reader_task = tokio::spawn(async move {
+            loop {
+                let frame = read_frame(&mut reader, MAX_FRAME_BYTES).await;
+                let failed = frame.is_err();
+                if in_tx.send(frame).await.is_err() || failed {
+                    break;
+                }
+            }
+        });
+        let res = client_loop(
+            &mut socket,
+            &mut in_rx,
+            id,
+            &name,
+            &udp_state_ms,
+            &peers,
+            &admin,
+            &world,
+            &tx,
+            &mut rx_ctrl,
+            &mut rx_snap,
+            &mut direct_rx,
+        )
+        .await;
+        reader_task.abort();
+        res
+    };
+    let result: Result<()> = session.await;
+
+    if let Ok(mut utm) = udp_tokens.lock() {
+        utm.remove(&udp_token);
+    }
+
+    let mut leave_despawns: Vec<u64> = Vec::new();
+    let remaining: Vec<(Uuid, Vec3)> = {
+        let mut map = peers.lock().await;
+        map.remove(&id);
+        admin.player_count.store(map.len(), Ordering::Relaxed);
+        map.values()
+            .filter(|p| p.state.pos.x.abs() > 1.0 || p.state.pos.y.abs() > 1.0)
+            .map(|p| (p.id, p.state.pos))
+            .collect()
+    };
+    {
+        let mut w = world.lock().await;
+        let now_leave = now_ms();
+        let owned_ids: Vec<u64> = w
+            .entities
+            .iter()
+            .filter_map(|(&nid, e)| if e.owner == Some(id) { Some(nid) } else { None })
+            .collect();
+        for nid in owned_ids {
+            if let Some(ent) = w.entities.get_mut(&nid) {
+                let mut best: Option<(Uuid, f32)> = None;
+                for &(pid, ppos) in &remaining {
+                    let d2 = ppos.dist2(ent.pos);
+                    if d2 <= 200.0 * 200.0 && best.map_or(true, |(_, bd2)| d2 < bd2) {
+                        best = Some((pid, d2));
+                    }
+                }
+                if let Some((new_owner, _)) = best {
+                    ent.owner = Some(new_owner);
+                    w.entity_last_ms.insert(nid, now_leave);
+                } else {
+                    w.entities.remove(&nid);
+                    w.entity_last_ms.remove(&nid);
+                    w.entity_dmg_guard_ms.remove(&nid);
+                    leave_despawns.push(nid);
+                }
+            }
+        }
+    }
+    for nid in leave_despawns {
+        let _ = tx.send(encode(&ServerMsg::EntityDespawn { net_id: nid })?);
+    }
+    if let Ok(mut dmap) = admin.direct_txs.lock() {
+        dmap.remove(&id);
+    }
+    if let Ok(mut rmap) = admin.role_cache.lock() {
+        rmap.remove(&id);
+    }
+    if let Ok(mut tg) = admin.teleport_grace.lock() {
+        tg.remove(&id);
+    }
+    admin.online.lock().await.remove(&id);
+    admin.kicked.lock().await.remove(&id);
+    admin.db.record_leave(id).await;
+    admin.lua.on_player_leave(&id.to_string(), &name);
+    admin.push_log(format!("[-] {name} left")).await;
+    let _ = tx.send(encode(&ServerMsg::PlayerLeft {
+        id,
+        name: name.clone(),
+    })?);
+    info!("{name} ({id}) left");
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn client_loop(
+    socket: &mut OwnedWriteHalf,
+    in_rx: &mut mpsc::Receiver<Result<Vec<u8>>>,
+    id: Uuid,
+    name: &str,
+    udp_state_ms: &Arc<AtomicU64>,
+    peers: &Peers,
+    admin: &AdminState,
+    world: &SharedWorld,
+    tx: &Tx,
+    rx_ctrl: &mut broadcast::Receiver<Vec<u8>>,
+    rx_snap: &mut broadcast::Receiver<Vec<u8>>,
+    direct_rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+) -> Result<()> {
+    let mut kick_check = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        // Bind first so the `kicked` guard is not held across the socket write.
+        let kicked = admin.kicked.lock().await.remove(&id);
+        if let Some(reason) = kicked {
+            let _ = write_frame(socket, &encode(&ServerMsg::Rejected { reason: reason.clone() })?).await;
+            anyhow::bail!("kicked: {reason}");
+        }
+        tokio::select! {
+            _ = kick_check.tick() => {}
+            frame = in_rx.recv() => {
+                let payload = frame.context("reader closed")??;
+                handle_msg(id, name, decode::<ClientMsg>(&payload).context("decode")?, peers, admin, world, tx, socket).await?;
+            }
+            d = direct_rx.recv() => {
+                match d {
+                    Some(buf) => write_frame(socket, &buf).await.context("write direct")?,
+                    None => {
+                        if !admin.kicked.lock().await.contains_key(&id) {
+                            anyhow::bail!("direct channel closed");
+                        }
+                    }
+                }
+            }
+            b = rx_ctrl.recv() => {
+                match b {
+                    Ok(buf) => {
+                        tokio::time::timeout(Duration::from_secs(5), socket.write_all(&buf))
+                            .await
+                            .context("write ctrl timeout")?
+                            .context("write ctrl")?;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        warn!("{name} ({id}) lagged ctrl channel by {skipped} frames");
+                        continue;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        anyhow::bail!("broadcast closed");
+                    }
+                }
+            }
+            s = rx_snap.recv() => {
+                match s {
+                    Ok(buf) => {
+                        // TCP snapshots continue until the client proves it receives UDP.
+                        if guard::tcp_snapshot_needed(udp_state_ms.load(Ordering::Relaxed), now_ms()) {
+                            tokio::time::timeout(Duration::from_secs(5), socket.write_all(&buf))
+                                .await
+                                .context("write snap timeout")?
+                                .context("write snap")?;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => anyhow::bail!("snap broadcast closed"),
+                }
+            }
+        }
+    }
+}
+
+async fn apply_peer_input(
+    id: Uuid,
+    udp_src: Option<SocketAddr>,
+    cmd: InputCmd,
+    peers: &Peers,
+) {
+    let now = now_ms();
+    let mut map = peers.lock().await;
+    if let Some(p) = map.get_mut(&id) {
+        p.last_seen_ms = now;
+        p.warned_stale = false;
+        if let Some(src) = udp_src {
+            if !guard::seq_is_newer(cmd.seq, p.last_udp_input_seq) {
+                return;
+            }
+            p.last_udp_input_seq = cmd.seq;
+            p.udp_addr = Some(src);
+            p.udp_state_ms.store(now, Ordering::Relaxed);
+        }
+        if !p.rl_state.allow(now) {
+            return;
+        }
+        p.state.last_input_seq = cmd.seq;
+        let dt_clamped = cmd.dt_ms.clamp(1, 200) as f32;
+        let mx = (cmd.move_x.clamp(-1000, 1000) as f32) / 1000.0;
+        let my = (cmd.move_y.clamp(-1000, 1000) as f32) / 1000.0;
+        let len = (mx * mx + my * my).sqrt();
+        let (nx, ny) = if len > 1.0 { (mx / len, my / len) } else { (mx, my) };
+        let step = (0.012 * dt_clamped).min(2.4);
+        let next_x = p.state.pos.x + nx * step;
+        let next_y = p.state.pos.y + ny * step;
+        if next_x.is_finite() && next_y.is_finite() {
+            p.state.pos.x = next_x.clamp(-50_000.0, 50_000.0);
+            p.state.pos.y = next_y.clamp(-50_000.0, 50_000.0);
+        }
+        p.state.heading = (cmd.yaw_cdeg as f32 / 100.0).rem_euclid(360.0);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_peer_state(
+    id: Uuid,
+    udp_meta: Option<(SocketAddr, u32)>,
+    pos: Vec3,
+    heading: f32,
+    health: f32,
+    in_vehicle: bool,
+    aiming: bool,
+    seq: u32,
+    mut ext: PeerExtState,
+    env: Option<WorldEnvState>,
+    peers: &Peers,
+    admin: &AdminState,
+    world: &SharedWorld,
+) {
+    if !is_valid_vec3(pos) || !is_valid_scalar(heading, 36_000.0) || !is_valid_scalar(health, 100_000.0) {
+        return;
+    }
+    guard::sanitize_ext(&mut ext);
+    let now = now_ms();
+    let live_role = admin
+        .role_cache
+        .lock()
+        .ok()
+        .and_then(|rc| rc.get(&id).cloned());
+    let has_tp_grace = admin
+        .teleport_grace
+        .lock()
+        .ok()
+        .and_then(|tg| tg.get(&id).copied())
+        .map(|until| now <= until)
+        .unwrap_or(false);
+
+    let is_admin_peer;
+    let mut ac_warning: Option<String> = None;
+    let in_map = pos.x.abs() > 1.0 || pos.y.abs() > 1.0;
+    {
+        let mut map = peers.lock().await;
+        if let Some(p) = map.get_mut(&id) {
+            p.last_seen_ms = now;
+            p.warned_stale = false;
+            if let Some((uaddr, useq)) = udp_meta {
+                if !guard::seq_is_newer(useq, p.last_udp_seq) {
+                    return;
+                }
+                p.last_udp_seq = useq;
+                p.udp_addr = Some(uaddr);
+                p.udp_state_ms.store(now, Ordering::Relaxed);
+            }
+            if let Some(lr) = live_role {
+                p.role = lr;
+            }
+            is_admin_peer = p.role == "admin";
+            if !p.rl_state.allow(now) {
+                return;
+            }
+
+            let mut accepted_pos = pos;
+            if in_map {
+                if is_admin_peer || has_tp_grace {
+                    p.move_budget.trust(pos, now);
+                } else {
+                    let (allowed_pos, clamped) = p.move_budget.apply(pos, now);
+                    accepted_pos = allowed_pos;
+                    if let Some((jump, max)) = clamped {
+                        if now.saturating_sub(p.last_ac_log_ms) >= 2000 {
+                            p.last_ac_log_ms = now;
+                            ac_warning = Some(format!(
+                                "[anti-cheat] Clamped unverified teleport from {} ({jump:.0}m, budget {max:.0}m)",
+                                p.name
+                            ));
+                        }
+                    }
+                }
+            }
+
+            p.state.pos = accepted_pos;
+            p.state.heading = heading.rem_euclid(360.0);
+            p.state.health = health.clamp(0.0, 100.0);
+            p.state.in_vehicle = in_vehicle;
+            p.state.aiming = aiming;
+            p.state.last_input_seq = seq;
+            p.state.ext = ext;
+        } else {
+            return;
+        }
+    }
+    if let Some(wmsg) = ac_warning {
+        warn!("{wmsg}");
+        admin.push_log(wmsg).await;
+    }
+    if in_map {
+        if let Some(ev) = env {
+            if ev.valid && ev.hour < 24 && ev.minute < 60 {
+                let mut persist_str = None;
+                {
+                    let mut w = world.lock().await;
+                    let take_auth = match w.env_authority {
+                        None => true,
+                        Some(cur) if cur == id => true,
+                        Some(_) => is_admin_peer && !w.world_env.valid,
+                    };
+                    if take_auth {
+                        let changed = !w.world_env.valid
+                            || w.world_env.hour != ev.hour
+                            || w.world_env.minute != ev.minute
+                            || w.world_env.weather != ev.weather;
+                        w.env_authority = Some(id);
+                        w.world_env = ev;
+                        if changed {
+                            persist_str = Some(format!("{}|{}|{}", ev.hour, ev.minute, ev.weather));
+                        }
+                    }
+                }
+                if let Some(val) = persist_str {
+                    if let Ok(mut kvs) = admin.kv_store.lock() {
+                        kvs.insert("world:env".into(), val.clone());
+                    }
+                    if let Ok(mut kvd) = admin.kv_dirty.lock() {
+                        kvd.insert("world:env".into(), val);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_entity_update(
+    id: Uuid,
+    udp_meta: Option<(SocketAddr, u32)>,
+    net_id: u64,
+    pos: Vec3,
+    vel: Vec3,
+    heading: f32,
+    health: f32,
+    weapon_hash: u32,
+    action_flags: u16,
+    target_peer: Option<Uuid>,
+    peers: &Peers,
+    world: &SharedWorld,
+) {
+    if !is_valid_vec3(pos)
+        || !is_valid_velocity(vel)
+        || !is_valid_scalar(heading, 36_000.0)
+        || !is_valid_scalar(health, 100_000.0)
+    {
+        return;
+    }
+    let now = now_ms();
+    {
+        let mut map = peers.lock().await;
+        if let Some(p) = map.get_mut(&id) {
+            p.last_seen_ms = now;
+            p.warned_stale = false;
+            if let Some((uaddr, useq)) = udp_meta {
+                if let Some(&prev_s) = p.last_udp_ent_seq.get(&net_id) {
+                    if !guard::seq_is_newer(useq, prev_s) {
+                        return;
+                    }
+                }
+                if p.last_udp_ent_seq.len() > 256 {
+                    p.last_udp_ent_seq.clear();
+                }
+                p.last_udp_ent_seq.insert(net_id, useq);
+                p.udp_addr = Some(uaddr);
+            }
+            if !p.rl_entity.allow(now) {
+                return;
+            }
+        } else {
+            return;
+        }
+    }
+    let mut w = world.lock().await;
+    let guard_until = w.entity_dmg_guard_ms.get(&net_id).copied().unwrap_or(0);
+    if let Some(ent) = w.entities.get_mut(&net_id) {
+        if ent.owner.is_none() {
+            ent.owner = Some(id);
+        }
+        if ent.owner == Some(id) {
+            let jump = ent.pos.dist2(pos).sqrt();
+            if jump <= 125.0 {
+                ent.pos = pos;
+            }
+            ent.vel = vel;
+            ent.heading = heading.rem_euclid(360.0);
+            ent.weapon_hash = weapon_hash;
+            ent.target_peer = target_peer;
+            let clamped_h = health.clamp(0.0, ent.max_health.max(100.0));
+            if now <= guard_until {
+                ent.health = ent.health.min(clamped_h);
+            } else {
+                ent.health = clamped_h;
+            }
+            let mut flags = action_flags;
+            if ent.health <= 0.0 {
+                flags |= 256;
+            }
+            ent.action_flags = flags;
+            w.entity_last_ms.insert(net_id, now);
+        }
+    }
+}
+
+async fn handle_msg(
+    id: Uuid,
+    name: &str,
+    msg: ClientMsg,
+    peers: &Peers,
+    admin: &AdminState,
+    world: &SharedWorld,
+    tx: &Tx,
+    socket: &mut OwnedWriteHalf,
+) -> Result<()> {
+    match msg {
+        ClientMsg::Heartbeat { client_time_ms, .. } => {
+            touch(id, peers).await;
+            let pong = ServerMsg::Pong {
+                client_time_ms,
+                server_time_ms: now_ms(),
+            };
+            write_frame(socket, &encode(&pong)?).await?;
+        }
+        ClientMsg::Input { cmd, .. } => {
+            apply_peer_input(id, None, cmd, peers).await;
+        }
+        ClientMsg::State {
+            pos,
+            heading,
+            health,
+            in_vehicle,
+            aiming,
+            seq,
+            ext,
+            env,
+            ..
+        } => {
+            apply_peer_state(
+                id, None, pos, heading, health, in_vehicle, aiming, seq, ext, env, peers, admin,
+                world,
+            )
+            .await;
+        }
+        ClientMsg::Chat { text, .. } => {
+            let now = now_ms();
+            {
+                let mut map = peers.lock().await;
+                if let Some(p) = map.get_mut(&id) {
+                    p.last_seen_ms = now;
+                    p.warned_stale = false;
+                    if !p.rl_chat.allow(now) {
+                        return Ok(());
+                    }
+                }
+            }
+            let clean = text.chars().take(256).collect::<String>();
+            if clean.trim().is_empty() {
+                return Ok(());
+            }
+            admin.db.record_chat(name, &clean).await;
+            admin.lua.on_chat(name, &clean);
+            admin.push_log(format!("[chat] {name}: {clean}")).await;
+            let _ = tx.send(encode(&ServerMsg::Chat {
+                from: name.to_string(),
+                text: clean,
+            })?);
+        }
+        ClientMsg::RequestAction { kind, hash, label, .. } => {
+            let now = now_ms();
+            {
+                let mut map = peers.lock().await;
+                if let Some(p) = map.get_mut(&id) {
+                    p.last_seen_ms = now;
+                    p.warned_stale = false;
+                    if !p.rl_action.allow(now) {
+                        return Ok(());
+                    }
+                }
+            }
+            // Live authoritative role check from role_cache (instant revocation!) with DB fallback
+            let cached_role = admin.role_cache.lock().ok().and_then(|rc| rc.get(&id).cloned());
+            let role = match cached_role {
+                Some(r) => r,
+                None => admin.db.get_player_role(name).await,
+            };
+            if let Some(p) = peers.lock().await.get_mut(&id) {
+                p.role = role.clone();
+            }
+            let allowed = match role.as_str() {
+                "admin" => true,
+                "moderator" => kind == "spawn_vehicle" || kind == "give_weapon",
+                "vip" => kind == "spawn_vehicle",
+                _ => false,
+            };
+            if allowed {
+                admin.send_player_action(id, &kind, hash, &label).await;
+            } else {
+                admin.push_log(format!("[role-denied] {name} (role={role}) tried {kind} ({label})")).await;
+                let _ = admin
+                    .send_direct(
+                        id,
+                        &ServerMsg::ExecAction {
+                            kind: "notify".into(),
+                            hash: 0,
+                            label: format!("RFO: تحتاج رتبة Admin لهذه الميزة (رتبتك الحالية: {role})"),
+                        },
+                    )
+                    .await;
+            }
+        }
+        ClientMsg::LuaEvent { event, payload, .. } => {
+            let now = now_ms();
+            let clean_ev: String = event.chars().take(128).collect();
+            let clean_pl: String = payload.chars().take(4096).collect();
+            // Client-triggered grace: once per connection per event, otherwise it disables the clamp.
+            let grace_bit: u8 = match clean_ev.as_str() {
+                "char:query_saved" => 1,
+                "char:confirm_spawn" => 2,
+                _ => 0,
+            };
+            let mut grant_grace = false;
+            {
+                let mut map = peers.lock().await;
+                if let Some(p) = map.get_mut(&id) {
+                    p.last_seen_ms = now;
+                    p.warned_stale = false;
+                    if !p.rl_lua.allow(now) {
+                        return Ok(());
+                    }
+                    grant_grace = grace_bit != 0 && p.self_grace_used & grace_bit == 0;
+                    p.self_grace_used |= grace_bit;
+                }
+            }
+            if grant_grace {
+                admin.grant_teleport_grace(id, 30_000);
+            }
+            admin.lua.on_net_event(&id.to_string(), name, &clean_ev, &clean_pl);
+        }
+        ClientMsg::EntitySpawn {
+            local_tag,
+            kind,
+            model_hash,
+            pos,
+            heading,
+            health,
+            max_health,
+            weapon_hash,
+            ..
+        } => {
+            if !is_valid_vec3(pos) || !heading.is_finite() || !health.is_finite() || !max_health.is_finite() {
+                return Ok(());
+            }
+            if pos.x.abs() < 1.0 && pos.y.abs() < 1.0 {
+                return Ok(());
+            }
+            let now = now_ms();
+            {
+                let mut map = peers.lock().await;
+                if let Some(p) = map.get_mut(&id) {
+                    p.last_seen_ms = now;
+                    p.warned_stale = false;
+                    if !p.rl_entity.allow(now) {
+                        return Ok(());
+                    }
+                } else {
+                    return Ok(());
+                }
+            }
+
+            let mut evicted_id: Option<u64> = None;
+            let (bind_msg, spawn_entity) = {
+                let mut w = world.lock().await;
+                // Deduplicate against already-networked NPC/Vehicle at the same spot (<= 3.2m)
+                if let Some(existing) = w.entities.values().find(|e| {
+                    e.kind == kind
+                        && e.pos.dist2(pos) <= 10.24
+                        && (e.model_hash == 0
+                            || model_hash == 0
+                            || (e.model_hash as u32) == (model_hash as u32))
+                }) {
+                    let bmsg = ServerMsg::EntityBind {
+                        local_tag,
+                        net_id: existing.net_id,
+                        owner: existing.owner,
+                    };
+                    (bmsg, None)
+                } else {
+                    if w.entities.len() >= 128 {
+                        if let Some((&oldest_id, _)) = w.entity_last_ms.iter().min_by_key(|(_, &ts)| ts) {
+                            w.entities.remove(&oldest_id);
+                            w.entity_last_ms.remove(&oldest_id);
+                            w.entity_dmg_guard_ms.remove(&oldest_id);
+                            evicted_id = Some(oldest_id);
+                        }
+                    }
+                    let net_id = w.next_entity_id.max(1);
+                    w.next_entity_id = net_id.wrapping_add(1).max(1);
+                    let max_h = max_health.clamp(100.0, 5000.0);
+                    let hp = health.clamp(0.0, max_h);
+                    let entity = EntityState {
+                        net_id,
+                        kind,
+                        owner: Some(id),
+                        pos,
+                        heading: heading.rem_euclid(360.0),
+                        health: hp,
+                        max_health: max_h,
+                        model_hash,
+                        vel: Vec3::default(),
+                        weapon_hash,
+                        action_flags: if hp <= 0.0 { 256 } else { 0 },
+                        target_peer: None,
+                    };
+                    w.entities.insert(net_id, entity.clone());
+                    w.entity_last_ms.insert(net_id, now);
+                    let bmsg = ServerMsg::EntityBind {
+                        local_tag,
+                        net_id,
+                        owner: Some(id),
+                    };
+                    (bmsg, Some(entity))
+                }
+            };
+
+            if let Some(old_id) = evicted_id {
+                let _ = tx.send(encode(&ServerMsg::EntityDespawn { net_id: old_id })?);
+            }
+            write_frame(socket, &encode(&bind_msg)?).await?;
+            if let Some(entity) = spawn_entity {
+                let _ = tx.send(encode(&ServerMsg::EntitySpawn { entity })?);
+            }
+        }
+        ClientMsg::EntityUpdate {
+            net_id,
+            pos,
+            vel,
+            heading,
+            health,
+            weapon_hash,
+            action_flags,
+            target_peer,
+            ..
+        } => {
+            apply_entity_update(
+                id,
+                None,
+                net_id,
+                pos,
+                vel,
+                heading,
+                health,
+                weapon_hash,
+                action_flags,
+                target_peer,
+                peers,
+                world,
+            )
+            .await;
+        }
+        ClientMsg::EntityDamage {
+            net_id,
+            damage,
+            weapon_hash,
+            ..
+        } => {
+            if !damage.is_finite() || damage <= 0.0 {
+                return Ok(());
+            }
+            let now = now_ms();
+            let (attacker_pos, attacker_in_veh) = {
+                let mut map = peers.lock().await;
+                if let Some(p) = map.get_mut(&id) {
+                    p.last_seen_ms = now;
+                    p.warned_stale = false;
+                    if !p.rl_entity.allow(now) {
+                        return Ok(());
+                    }
+                    let in_map = p.state.pos.x.abs() > 1.0 || p.state.pos.y.abs() > 1.0;
+                    if !in_map || p.state.health <= 0.5 {
+                        return Ok(());
+                    }
+                    (p.state.pos, p.state.in_vehicle)
+                } else {
+                    return Ok(());
+                }
+            };
+            let is_melee = !attacker_in_veh && (weapon_hash == 0 || weapon_hash == 0xA271_9263);
+            let max_range = if is_melee { 15.0 } else { 380.0 };
+            let max_dmg = if is_melee { 90.0 } else { 500.0 };
+
+            let dmg_msg = {
+                let mut w = world.lock().await;
+                let updated = if let Some(ent) = w.entities.get_mut(&net_id) {
+                    let dist = attacker_pos.dist2(ent.pos).sqrt();
+                    if dist > max_range {
+                        None
+                    } else {
+                        let dmg = damage.clamp(1.0, max_dmg);
+                        ent.health = (ent.health - dmg).max(0.0);
+                        if ent.health <= 0.0 {
+                            ent.action_flags |= 256;
+                        }
+                        Some((ent.health, dmg))
+                    }
+                } else {
+                    None
+                };
+                if let Some((new_hp, dmg)) = updated {
+                    w.entity_last_ms.insert(net_id, now);
+                    w.entity_dmg_guard_ms.insert(net_id, now + 650);
+                    Some(ServerMsg::EntityDamaged {
+                        net_id,
+                        health: new_hp,
+                        damage: dmg,
+                        attacker: Some(id),
+                        weapon_hash,
+                    })
+                } else {
+                    None
+                }
+            };
+            if let Some(m) = dmg_msg {
+                let _ = tx.send(encode(&m)?);
+            }
+        }
+        ClientMsg::EntityDespawn { net_id, .. } => {
+            let now = now_ms();
+            let is_admin_peer = {
+                let mut map = peers.lock().await;
+                if let Some(p) = map.get_mut(&id) {
+                    p.last_seen_ms = now;
+                    p.warned_stale = false;
+                    if !p.rl_entity.allow(now) {
+                        return Ok(());
+                    }
+                    p.role == "admin"
+                } else {
+                    return Ok(());
+                }
+            };
+            let removed = {
+                let mut w = world.lock().await;
+                let can_remove = w
+                    .entities
+                    .get(&net_id)
+                    .map_or(false, |e| e.owner == Some(id) || is_admin_peer);
+                if can_remove {
+                    w.entities.remove(&net_id);
+                    w.entity_last_ms.remove(&net_id);
+                    w.entity_dmg_guard_ms.remove(&net_id);
+                    true
+                } else {
+                    false
+                }
+            };
+            if removed {
+                let _ = tx.send(encode(&ServerMsg::EntityDespawn { net_id })?);
+            }
+        }
+        ClientMsg::Disconnect { .. } => anyhow::bail!("client disconnect"),
+        ClientMsg::Hello { .. } => {}
+    }
+    Ok(())
+}
+
+async fn touch(id: Uuid, peers: &Peers) {
+    if let Some(p) = peers.lock().await.get_mut(&id) {
+        p.last_seen_ms = now_ms();
+        p.warned_stale = false;
+    }
+}
+/// Waits indefinitely for the next length prefix (the reaper handles silent peers),
+/// but the payload must follow within `PAYLOAD_TIMEOUT`.
+async fn read_frame(socket: &mut OwnedReadHalf, max_len: usize) -> Result<Vec<u8>> {
+    let mut len_buf = [0u8; 4];
+    socket.read_exact(&mut len_buf).await.context("read len")?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len == 0 || len > max_len {
+        anyhow::bail!("bad frame len {len}");
+    }
+    let mut payload = vec![0u8; len];
+    tokio::time::timeout(PAYLOAD_TIMEOUT, socket.read_exact(&mut payload))
+        .await
+        .context("read payload timeout")?
+        .context("read payload")?;
+    Ok(payload)
+}
+async fn write_frame(socket: &mut OwnedWriteHalf, buf: &[u8]) -> Result<()> {
+    tokio::time::timeout(WRITE_TIMEOUT, socket.write_all(buf))
+        .await
+        .context("write frame timeout")?
+        .context("write frame")?;
+    Ok(())
+}
+fn sanitize_name(name: &str) -> String {
+    let s: String = name.trim().chars().take(32).filter(|c| !c.is_control()).collect();
+    if s.is_empty() {
+        "Player".into()
+    } else {
+        s
+    }
+}

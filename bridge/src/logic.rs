@@ -1,0 +1,743 @@
+//! Pure client-side rules: no game calls, no sockets, unit-testable.
+
+use rfo_shared::{EntityState, NetPlayer, PeerExtState, Snapshot, Vec3, WorldEnvState, INTERP_DELAY_MS};
+use std::collections::{HashMap, VecDeque};
+use uuid::Uuid;
+
+/// Server-clock estimate. `offset = server_time + rtt/2 - local`; the lowest-RTT sample of the window wins.
+#[derive(Default)]
+pub struct ClockSync {
+    samples: VecDeque<(u64, i64)>,
+}
+
+impl ClockSync {
+    pub fn add(&mut self, rtt_ms: u64, server_time_ms: u64, local_ms: u64) {
+        let offset = server_time_ms as i64 + (rtt_ms / 2) as i64 - local_ms as i64;
+        self.samples.push_back((rtt_ms, offset));
+        while self.samples.len() > 16 {
+            self.samples.pop_front();
+        }
+    }
+
+    pub fn offset_ms(&self) -> i64 {
+        self.samples.iter().min_by_key(|s| s.0).map_or(0, |s| s.1)
+    }
+
+    /// Interpolation target in the server's time domain.
+    pub fn render_time(&self, local_ms: u64, rtt_ms: u64) -> u64 {
+        (local_ms as i64 + self.offset_ms() - (INTERP_DELAY_MS + rtt_ms / 2) as i64).max(0) as u64
+    }
+}
+
+const UDP_GRACE_MS: u64 = 2200;
+const UDP_FIRST_PING_MS: u64 = 5000;
+const UDP_ALIVE_MS: u64 = 4500;
+const UDP_PROBE_WINDOW_MS: u64 = 1500;
+const UDP_BACKOFF_MIN_MS: u64 = 30_000;
+const UDP_BACKOFF_MAX_MS: u64 = 300_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UdpPlan {
+    pub send_state: bool,
+    pub send_ping: bool,
+}
+
+/// Decides whether the client may talk UDP. The server switches to UDP snapshots on any datagram
+/// from us, so a link that returns nothing must fall completely silent for TCP to resume.
+pub struct UdpLink {
+    connect_ms: u64,
+    probe_at: u64,
+    backoff: u64,
+}
+
+impl UdpLink {
+    pub fn new(connect_ms: u64) -> Self {
+        Self { connect_ms, probe_at: 0, backoff: UDP_BACKOFF_MIN_MS }
+    }
+
+    /// `last_rx_ms` is 0 while nothing was ever received over UDP.
+    pub fn plan(&mut self, now: u64, last_rx_ms: u64) -> UdpPlan {
+        let both = UdpPlan { send_state: true, send_ping: true };
+        let ping_only = UdpPlan { send_state: false, send_ping: true };
+        let silent = UdpPlan { send_state: false, send_ping: false };
+        let age = now.saturating_sub(self.connect_ms);
+        if last_rx_ms > 0 && now.saturating_sub(last_rx_ms) <= UDP_ALIVE_MS {
+            self.probe_at = 0;
+            self.backoff = UDP_BACKOFF_MIN_MS;
+            return both;
+        }
+        if last_rx_ms == 0 {
+            // Never heard anything: one-way or blocked. Try briefly, then stay on TCP for this session.
+            return if age <= UDP_GRACE_MS {
+                both
+            } else if age <= UDP_FIRST_PING_MS {
+                ping_only
+            } else {
+                silent
+            };
+        }
+        // Was alive, went quiet: silent, with probes at a doubling interval.
+        if self.probe_at == 0 {
+            self.probe_at = now + self.backoff;
+        }
+        if now < self.probe_at {
+            silent
+        } else if now < self.probe_at + UDP_PROBE_WINDOW_MS {
+            ping_only
+        } else {
+            self.backoff = (self.backoff * 2).min(UDP_BACKOFF_MAX_MS);
+            self.probe_at = now + self.backoff;
+            silent
+        }
+    }
+}
+
+struct Partial {
+    snap: Snapshot,
+    got: Vec<bool>,
+}
+
+/// Orders snapshots by tick. Returns `(snapshot, complete)`; an incomplete one is only safe to upsert.
+#[derive(Default)]
+pub struct SnapshotAssembler {
+    applied: Option<u32>,
+    partial: Option<Partial>,
+}
+
+impl SnapshotAssembler {
+    fn stale(&self, tick: u32) -> bool {
+        self.applied.is_some_and(|a| tick <= a) || self.partial.as_ref().is_some_and(|p| tick < p.snap.tick)
+    }
+
+    /// Releases an unfinished snapshot that a newer tick has overtaken.
+    fn flush_older(&mut self, tick: u32, out: &mut Vec<(Snapshot, bool)>) {
+        if self.partial.as_ref().is_some_and(|p| p.snap.tick < tick) {
+            if let Some(p) = self.partial.take() {
+                self.applied = Some(p.snap.tick);
+                out.push((p.snap, false));
+            }
+        }
+    }
+
+    pub fn push_full(&mut self, snap: Snapshot) -> Vec<(Snapshot, bool)> {
+        let mut out = Vec::new();
+        if self.applied.is_some_and(|a| snap.tick <= a) {
+            return out;
+        }
+        self.flush_older(snap.tick, &mut out);
+        if self.partial.as_ref().is_some_and(|p| p.snap.tick <= snap.tick) {
+            self.partial = None;
+        }
+        // A full (TCP) snapshot older than a pending partial still applies; the partial stays.
+        self.applied = Some(snap.tick);
+        out.push((snap, true));
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_chunk(
+        &mut self,
+        tick: u32,
+        server_time_ms: u64,
+        chunk_idx: u8,
+        total_chunks: u8,
+        world_env: WorldEnvState,
+        players: Vec<NetPlayer>,
+        entities: Vec<EntityState>,
+    ) -> Vec<(Snapshot, bool)> {
+        let mut out = Vec::new();
+        if self.stale(tick) || chunk_idx >= total_chunks.max(1) {
+            return out;
+        }
+        self.flush_older(tick, &mut out);
+        let total = total_chunks.max(1) as usize;
+        let p = self.partial.get_or_insert_with(|| Partial {
+            snap: Snapshot {
+                tick,
+                server_time_ms,
+                players: Vec::new(),
+                entities: Vec::new(),
+                your_last_input_seq: 0,
+                world_env,
+            },
+            got: vec![false; total],
+        });
+        if p.got.len() == total && !p.got[chunk_idx as usize] {
+            p.got[chunk_idx as usize] = true;
+            p.snap.players.extend(players);
+            p.snap.entities.extend(entities);
+        }
+        if p.got.iter().all(|&g| g) {
+            if let Some(done) = self.partial.take() {
+                self.applied = Some(done.snap.tick);
+                out.push((done.snap, true));
+            }
+        }
+        out
+    }
+}
+
+const SPAWN_PROTECT_MS: u64 = 1500;
+const TOMBSTONE_MS: u64 = 3000;
+
+/// Replicated entities as seen by the client. TCP spawn/bind/despawn and tick snapshots race each other.
+#[derive(Default)]
+pub struct EntityStore {
+    map: HashMap<u64, EntityState>,
+    protected: HashMap<u64, u64>,
+    dead: HashMap<u64, u64>,
+}
+
+impl EntityStore {
+    pub fn apply(&mut self, entities: &[EntityState], complete: bool, now: u64) {
+        self.protected.retain(|_, until| *until > now);
+        self.dead.retain(|_, until| *until > now);
+        if complete {
+            let protected = &self.protected;
+            self.map.retain(|id, _| protected.contains_key(id) || entities.iter().any(|e| e.net_id == *id));
+        }
+        for e in entities {
+            if !self.dead.contains_key(&e.net_id) {
+                self.map.insert(e.net_id, e.clone());
+            }
+        }
+    }
+
+    pub fn spawn(&mut self, e: EntityState, now: u64) {
+        self.dead.remove(&e.net_id);
+        self.protect(e.net_id, now);
+        self.map.insert(e.net_id, e);
+    }
+
+    pub fn protect(&mut self, net_id: u64, now: u64) {
+        self.protected.insert(net_id, now + SPAWN_PROTECT_MS);
+    }
+
+    pub fn is_protected(&self, net_id: u64, now: u64) -> bool {
+        self.protected.get(&net_id).is_some_and(|until| *until > now)
+    }
+
+    pub fn despawn(&mut self, net_id: u64, now: u64) {
+        self.map.remove(&net_id);
+        self.protected.remove(&net_id);
+        self.dead.insert(net_id, now + TOMBSTONE_MS);
+    }
+
+    pub fn get_mut(&mut self, net_id: u64) -> Option<&mut EntityState> {
+        self.map.get_mut(&net_id)
+    }
+
+    pub fn snapshot_map(&self) -> HashMap<u64, EntityState> {
+        self.map.clone()
+    }
+
+    pub fn clear(&mut self) {
+        self.map.clear();
+        self.protected.clear();
+        self.dead.clear();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VehHost {
+    Local,
+    Peer(Uuid),
+}
+
+/// A vehicle somebody broadcasts as theirs (driving it, or parked: seat < 0).
+pub struct VehCandidate {
+    pub host: VehHost,
+    pub model: u64,
+    pub pos: Vec3,
+    pub seat: i8,
+}
+
+const HOST_ATTACH_DIST: f32 = 12.0;
+const HOST_KEEP_DIST: f32 = 30.0;
+
+/// Which broadcast vehicle a passenger is sitting in. Drivers beat parked cars, then the nearest wins;
+/// an established host is kept over a wider radius because both positions are latency-skewed.
+pub fn find_vehicle_host(
+    passenger: Uuid,
+    model: u64,
+    pos: Vec3,
+    previous: Option<VehHost>,
+    candidates: &[VehCandidate],
+) -> Option<VehHost> {
+    let usable = |c: &&VehCandidate| {
+        c.seat < 0 && c.host != VehHost::Peer(passenger) && c.model != 0 && c.model as u32 == model as u32
+    };
+    if let Some(prev) = previous {
+        if candidates
+            .iter()
+            .filter(usable)
+            .any(|c| c.host == prev && c.pos.dist2(pos) <= HOST_KEEP_DIST * HOST_KEEP_DIST)
+        {
+            return Some(prev);
+        }
+    }
+    candidates
+        .iter()
+        .filter(usable)
+        .filter(|c| c.pos.dist2(pos) <= HOST_ATTACH_DIST * HOST_ATTACH_DIST)
+        .min_by(|a, b| {
+            (a.seat != -1)
+                .cmp(&(b.seat != -1))
+                .then(a.pos.dist2(pos).total_cmp(&b.pos.dist2(pos)))
+        })
+        .map(|c| c.host)
+}
+
+const SHOT_HOLD_MS: u64 = 100;
+
+/// Holds a one-frame "is shooting" edge long enough for several state packets to carry it.
+/// Shorter than the 120 ms remote fire interval, so one shot replays as one bullet.
+#[derive(Default)]
+pub struct ShotLatch {
+    until: u64,
+}
+
+impl ShotLatch {
+    pub fn update(&mut self, now: u64, shooting_now: bool) -> bool {
+        if shooting_now {
+            self.until = now + SHOT_HOLD_MS;
+        }
+        now < self.until
+    }
+}
+
+/// Frames in a row a spawned ped must report health above 0 before anything writes to its health.
+pub const READY_FRAMES: u8 = 5;
+
+/// Latched per ped handle: the async spawn path returns before the health component exists.
+#[derive(Default)]
+pub struct ReadyGate {
+    ped: [u64; 2],
+    frames: u8,
+}
+
+impl ReadyGate {
+    /// A ped that already lived in the world needs no warm-up.
+    pub fn ready(ped: [u64; 2]) -> Self {
+        Self { ped, frames: READY_FRAMES }
+    }
+
+    pub fn is_ready(&self, ped: [u64; 2]) -> bool {
+        self.ped == ped && self.frames >= READY_FRAMES
+    }
+
+    /// Call once per frame with the health just read. A different handle starts over.
+    pub fn observe(&mut self, ped: [u64; 2], health: i32) -> bool {
+        if self.ped != ped {
+            *self = Self { ped, frames: 0 };
+        }
+        if self.frames < READY_FRAMES {
+            self.frames = if health > 0 { self.frames + 1 } else { 0 };
+        }
+        self.frames >= READY_FRAMES
+    }
+}
+
+/// Fires at most once per period; the first call always fires.
+#[derive(Default)]
+pub struct Cadence {
+    last: Option<u64>,
+}
+
+impl Cadence {
+    pub fn due(&mut self, now: u64, period_ms: u64) -> bool {
+        let due = self.last.map_or(true, |l| now.saturating_sub(l) >= period_ms);
+        if due {
+            self.last = Some(now);
+        }
+        due
+    }
+
+    pub fn force(&mut self) {
+        self.last = None;
+    }
+}
+
+/// How far a destination or aim point must move before the task is issued again.
+pub const TASK_MOVE_M: f32 = 0.75;
+/// An unchanged task is reissued this often, in case the game dropped it.
+pub const TASK_REFRESH_MS: u64 = 1000;
+
+#[derive(Clone, Copy)]
+pub struct TaskGoal {
+    pub aiming: bool,
+    pub speed: f32,
+    pub dest: Vec3,
+    pub aim: Vec3,
+}
+
+/// Reissue a movement/aim task only when its goal changed, else on the slow refresh.
+#[derive(Default)]
+pub struct TaskThrottle {
+    last: Option<(TaskGoal, u64)>,
+}
+
+impl TaskThrottle {
+    /// `min_gap_ms` bounds the rate when the goal changes every frame.
+    pub fn should_issue(&mut self, now: u64, min_gap_ms: u64, goal: TaskGoal) -> bool {
+        let issue = match self.last {
+            None => true,
+            Some((prev, at)) => {
+                let age = now.saturating_sub(at);
+                let changed = prev.aiming != goal.aiming
+                    || prev.speed != goal.speed
+                    || prev.dest.dist2(goal.dest) > TASK_MOVE_M * TASK_MOVE_M
+                    || (goal.aiming && prev.aim.dist2(goal.aim) > TASK_MOVE_M * TASK_MOVE_M);
+                age >= TASK_REFRESH_MS || (changed && age >= min_gap_ms)
+            }
+        };
+        if issue {
+            self.last = Some((goal, now));
+        }
+        issue
+    }
+
+    /// Something else took over or cleared the ped's tasks.
+    pub fn reset(&mut self) {
+        self.last = None;
+    }
+}
+
+const VEL_WINDOW_US: u64 = 30_000;
+const VEL_MAX_GAP_US: u64 = 500_000;
+const VEL_MAX_STEP_M: f32 = 25.0;
+
+/// Velocity from per-frame positions, differenced over at least 30 ms so frame-time jitter averages out.
+#[derive(Default)]
+pub struct VelocityEstimator {
+    history: VecDeque<(u64, Vec3)>,
+}
+
+impl VelocityEstimator {
+    pub fn update(&mut self, now_us: u64, pos: Vec3) -> Vec3 {
+        if let Some(&(t, p)) = self.history.back() {
+            let jump = p.dist2(pos) > VEL_MAX_STEP_M * VEL_MAX_STEP_M;
+            if now_us < t || now_us - t > VEL_MAX_GAP_US || jump {
+                self.history.clear();
+            }
+        }
+        self.history.push_back((now_us, pos));
+        // Keep the youngest sample that is already a full window old as the base.
+        while self.history.len() > 2 && self.history[1].0 + VEL_WINDOW_US <= now_us {
+            self.history.pop_front();
+        }
+        let (t0, p0) = self.history[0];
+        if now_us <= t0 {
+            return Vec3::default();
+        }
+        let dt = ((now_us - t0) as f32 / 1_000_000.0).max(0.008);
+        Vec3 {
+            x: ((pos.x - p0.x) / dt).clamp(-95.0, 95.0),
+            y: ((pos.y - p0.y) / dt).clamp(-95.0, 95.0),
+            z: ((pos.z - p0.z) / dt).clamp(-65.0, 65.0),
+        }
+    }
+}
+
+fn lerp_angle_deg(a: f32, b: f32, t: f32) -> f32 {
+    let mut diff = (b - a) % 360.0;
+    if diff > 180.0 {
+        diff -= 360.0;
+    } else if diff < -180.0 {
+        diff += 360.0;
+    }
+    a + diff * t.clamp(0.0, 1.0)
+}
+
+#[derive(Clone)]
+pub struct SnapshotSample {
+    pub server_time_ms: u64,
+    pub tick: u32,
+    pub pos: Vec3,
+    pub heading: f32,
+    pub health: f32,
+    pub in_vehicle: bool,
+    pub ext: PeerExtState,
+}
+
+pub struct InterpBuffer {
+    samples: VecDeque<SnapshotSample>,
+}
+
+impl InterpBuffer {
+    pub fn new() -> Self {
+        Self {
+            samples: VecDeque::with_capacity(128),
+        }
+    }
+    pub fn push(&mut self, s: SnapshotSample) {
+        if self.samples.back().map(|b| b.tick >= s.tick).unwrap_or(false) {
+            return;
+        }
+        self.samples.push_back(s);
+        while self.samples.len() > 64 {
+            self.samples.pop_front();
+        }
+    }
+    pub fn sample(&self, render_time_ms: u64) -> Option<SnapshotSample> {
+        if self.samples.len() < 2 {
+            return self.samples.back().cloned();
+        }
+        for i in 0..self.samples.len() - 1 {
+            let a = &self.samples[i];
+            let b = &self.samples[i + 1];
+            if a.server_time_ms <= render_time_ms && render_time_ms <= b.server_time_ms {
+                let span = (b.server_time_ms - a.server_time_ms).max(1) as f32;
+                let t = ((render_time_ms - a.server_time_ms) as f32 / span).clamp(0.0, 1.0);
+                let mut ext = b.ext.clone();
+                ext.vel = a.ext.vel.lerp(b.ext.vel, t);
+                if a.ext.veh_model != 0 && a.ext.veh_model == b.ext.veh_model {
+                    ext.veh_pos = a.ext.veh_pos.lerp(b.ext.veh_pos, t);
+                    ext.veh_rot = Vec3 {
+                        x: lerp_angle_deg(a.ext.veh_rot.x, b.ext.veh_rot.x, t),
+                        y: lerp_angle_deg(a.ext.veh_rot.y, b.ext.veh_rot.y, t),
+                        z: lerp_angle_deg(a.ext.veh_rot.z, b.ext.veh_rot.z, t),
+                    };
+                }
+                return Some(SnapshotSample {
+                    server_time_ms: render_time_ms,
+                    tick: b.tick,
+                    pos: a.pos.lerp(b.pos, t),
+                    heading: lerp_angle_deg(a.heading, b.heading, t),
+                    health: b.health,
+                    in_vehicle: b.in_vehicle,
+                    ext,
+                });
+            }
+        }
+        if let Some(last) = self.samples.back() {
+            if render_time_ms > last.server_time_ms {
+                // Dead-reckoning extrapolation up to 110ms for zero-lag movement during network jitter!
+                let dt = ((render_time_ms - last.server_time_ms).min(110) as f32) / 1000.0;
+                let mut out = last.clone();
+                if out.in_vehicle && out.ext.veh_model != 0 {
+                    out.ext.veh_pos = Vec3 {
+                        x: out.ext.veh_pos.x + out.ext.vel.x * dt,
+                        y: out.ext.veh_pos.y + out.ext.vel.y * dt,
+                        z: out.ext.veh_pos.z + out.ext.vel.z * dt,
+                    };
+                }
+                out.pos = Vec3 {
+                    x: out.pos.x + out.ext.vel.x * dt,
+                    y: out.pos.y + out.ext.vel.y * dt,
+                    z: out.pos.z + out.ext.vel.z * dt,
+                };
+                return Some(out);
+            }
+        }
+        self.samples.front().cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rfo_shared::EntityKind;
+
+    fn ent(id: u64) -> EntityState {
+        EntityState {
+            net_id: id,
+            kind: EntityKind::Npc,
+            owner: None,
+            pos: Vec3::default(),
+            heading: 0.0,
+            health: 100.0,
+            max_health: 100.0,
+            model_hash: 0,
+            vel: Vec3::default(),
+            weapon_hash: 0,
+            action_flags: 0,
+            target_peer: None,
+        }
+    }
+
+    fn chunk(a: &mut SnapshotAssembler, tick: u32, idx: u8, total: u8, id: u64) -> Vec<(Snapshot, bool)> {
+        a.push_chunk(tick, tick as u64, idx, total, WorldEnvState::default(), Vec::new(), vec![ent(id)])
+    }
+
+    #[test]
+    fn clock_offset_uses_lowest_rtt_and_server_domain() {
+        let mut c = ClockSync::default();
+        c.add(400, 1_000_000, 5_000);
+        c.add(40, 1_000_100, 5_100);
+        assert_eq!(c.offset_ms(), 995_020);
+        assert_eq!(c.render_time(6_000, 40), 6_000 + 995_020 - INTERP_DELAY_MS - 20);
+        let mut behind = ClockSync::default();
+        behind.add(0, 1_000, 9_000);
+        assert_eq!(behind.offset_ms(), -8_000);
+    }
+
+    #[test]
+    fn udp_never_answered_goes_silent_for_the_session() {
+        let mut l = UdpLink::new(1_000);
+        assert_eq!(l.plan(1_100, 0), UdpPlan { send_state: true, send_ping: true });
+        assert_eq!(l.plan(4_000, 0), UdpPlan { send_state: false, send_ping: true });
+        assert_eq!(l.plan(7_000, 0), UdpPlan { send_state: false, send_ping: false });
+        assert_eq!(l.plan(900_000, 0), UdpPlan { send_state: false, send_ping: false });
+    }
+
+    #[test]
+    fn udp_lost_link_probes_with_backoff_and_recovers() {
+        let mut l = UdpLink::new(0);
+        assert!(l.plan(1_000, 900).send_state);
+        assert_eq!(l.plan(10_000, 900), UdpPlan { send_state: false, send_ping: false });
+        assert_eq!(l.plan(40_000, 900), UdpPlan { send_state: false, send_ping: true });
+        assert!(!l.plan(42_000, 900).send_ping);
+        assert!(!l.plan(72_000, 900).send_ping);
+        assert!(l.plan(102_000, 900).send_ping);
+        assert!(l.plan(102_100, 102_050).send_state);
+    }
+
+    #[test]
+    fn late_chunks_never_replace_newer_ones() {
+        let mut a = SnapshotAssembler::default();
+        assert!(chunk(&mut a, 10, 0, 2, 1).is_empty());
+        assert!(chunk(&mut a, 9, 0, 2, 2).is_empty());
+        let out = chunk(&mut a, 10, 1, 2, 3);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].1);
+        assert_eq!(out[0].0.entities.len(), 2);
+        assert!(chunk(&mut a, 10, 0, 2, 1).is_empty());
+    }
+
+    #[test]
+    fn lost_chunk_is_released_as_incomplete() {
+        let mut a = SnapshotAssembler::default();
+        assert!(chunk(&mut a, 5, 0, 2, 1).is_empty());
+        let out = chunk(&mut a, 6, 0, 2, 2);
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].0.tick, out[0].1), (5, false));
+    }
+
+    #[test]
+    fn incomplete_snapshot_and_fresh_spawn_cause_no_despawn() {
+        let mut s = EntityStore::default();
+        s.apply(&[ent(1), ent(2)], true, 0);
+        s.apply(&[ent(1)], false, 10);
+        assert_eq!(s.snapshot_map().len(), 2);
+        s.spawn(ent(3), 20);
+        s.apply(&[ent(1)], true, 30);
+        assert!(s.snapshot_map().contains_key(&3));
+        assert!(!s.snapshot_map().contains_key(&2));
+        s.apply(&[ent(1)], true, 5_000);
+        assert!(!s.snapshot_map().contains_key(&3));
+        s.despawn(1, 6_000);
+        s.apply(&[ent(1)], true, 6_100);
+        assert!(s.snapshot_map().is_empty());
+    }
+
+    #[test]
+    fn passenger_attaches_to_driver_not_parked_twin() {
+        let me = Uuid::from_u128(1);
+        let driver = Uuid::from_u128(2);
+        let parked = Uuid::from_u128(3);
+        let at = |x: f32| Vec3 { x, y: 100.0, z: 0.0 };
+        let cands = [
+            VehCandidate { host: VehHost::Peer(parked), model: 7, pos: at(101.0), seat: -128 },
+            VehCandidate { host: VehHost::Peer(driver), model: 7, pos: at(108.0), seat: -1 },
+            VehCandidate { host: VehHost::Peer(me), model: 7, pos: at(100.0), seat: -1 },
+        ];
+        assert_eq!(find_vehicle_host(me, 7, at(100.0), None, &cands), Some(VehHost::Peer(driver)));
+        assert_eq!(find_vehicle_host(me, 8, at(100.0), None, &cands), None);
+        assert_eq!(find_vehicle_host(me, 7, at(130.0), None, &cands), None);
+        assert_eq!(
+            find_vehicle_host(me, 7, at(130.0), Some(VehHost::Peer(driver)), &cands),
+            Some(VehHost::Peer(driver))
+        );
+    }
+
+    #[test]
+    fn single_shot_is_held_briefly() {
+        let mut l = ShotLatch::default();
+        assert!(!l.update(0, false));
+        assert!(l.update(16, true));
+        assert!(l.update(110, false));
+        assert!(!l.update(116, false));
+    }
+
+    fn at(x: f32) -> Vec3 {
+        Vec3 { x, y: 0.0, z: 0.0 }
+    }
+
+    #[test]
+    fn health_gate_needs_consecutive_frames_and_restarts_per_ped() {
+        let mut g = ReadyGate::default();
+        let ped = [1, 2];
+        for _ in 0..READY_FRAMES - 1 {
+            assert!(!g.observe(ped, 200));
+        }
+        assert!(!g.observe(ped, 0));
+        for _ in 0..READY_FRAMES - 1 {
+            assert!(!g.observe(ped, 200));
+        }
+        assert!(g.observe(ped, 200));
+        assert!(g.observe(ped, 0), "latched: a later death does not close the gate");
+        assert!(!g.observe([3, 4], 200));
+        assert!(!g.is_ready(ped));
+        assert!(ReadyGate::ready(ped).is_ready(ped));
+    }
+
+    #[test]
+    fn cadence_fires_first_then_per_period() {
+        let mut c = Cadence::default();
+        assert!(c.due(0, 200));
+        assert!(!c.due(199, 200));
+        assert!(c.due(200, 200));
+        c.force();
+        assert!(c.due(201, 200));
+    }
+
+    #[test]
+    fn task_is_reissued_only_on_change_or_refresh() {
+        let mut t = TaskThrottle::default();
+        let g = TaskGoal { aiming: false, speed: 1.0, dest: at(0.0), aim: at(0.0) };
+        assert!(t.should_issue(0, 140, g));
+        assert!(!t.should_issue(500, 140, TaskGoal { dest: at(0.5), aim: at(50.0), ..g }));
+        assert!(t.should_issue(600, 140, TaskGoal { dest: at(1.0), ..g }));
+        assert!(!t.should_issue(700, 140, TaskGoal { speed: 2.0, ..g }), "rate bound");
+        assert!(t.should_issue(740, 140, TaskGoal { speed: 2.0, ..g }));
+        assert!(t.should_issue(1740, 140, TaskGoal { speed: 2.0, ..g }));
+        t.reset();
+        assert!(t.should_issue(1741, 140, g));
+    }
+
+    #[test]
+    fn velocity_from_frame_samples_is_steady_and_drops_teleports() {
+        let mut v = VelocityEstimator::default();
+        let mut out = v.update(0, at(0.0));
+        assert_eq!(out, Vec3::default());
+        for i in 1..10u64 {
+            let t = i * 16_667;
+            out = v.update(t, at(t as f32 * 10.0 / 1_000_000.0));
+        }
+        assert!((out.x - 10.0).abs() < 0.01, "{}", out.x);
+        assert_eq!(v.update(200_000, at(500.0)), Vec3::default());
+    }
+
+    #[test]
+    fn interpolation_follows_the_frame_time() {
+        let mut b = InterpBuffer::new();
+        for (tick, ms, x) in [(1, 1000, 0.0), (2, 1016, 1.6)] {
+            let ext = PeerExtState { vel: at(100.0), ..Default::default() };
+            b.push(SnapshotSample {
+                server_time_ms: ms,
+                tick,
+                pos: at(x),
+                heading: 0.0,
+                health: 100.0,
+                in_vehicle: false,
+                ext,
+            });
+        }
+        let x = |t| b.sample(t).map(|s| s.pos.x).unwrap_or(f32::NAN);
+        assert!((x(1004) - 0.4).abs() < 0.001);
+        assert!((x(1012) - 1.2).abs() < 0.001);
+        assert!((x(1026) - 2.6).abs() < 0.001);
+        assert!((x(5000) - 12.6).abs() < 0.001, "extrapolation stops at 110 ms");
+    }
+}

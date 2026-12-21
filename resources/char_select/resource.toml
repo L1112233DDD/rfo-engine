@@ -1,0 +1,4 @@
+name = "char_select"
+description = "Pre-Spawn Character Selection, MariaDB Saved Avatar Model & Quick Workout/Scenario Emotes"
+server_scripts = ["server/main.lua"]
+client_scripts = ["client/select.lua"]

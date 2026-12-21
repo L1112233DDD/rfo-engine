@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>txAdmin • RFO Engine EU</title>
+  <link rel="stylesheet" href="/admin.css" />
+</head>
+<body>
+  <div id="login-screen" class="login-wrap">
+    <form id="login-form" class="login-card">
+      <h1>RFO <span>txAdmin</span></h1>
+      <p>أدخل كلمة مرور الأدمن للتحكم في السيرفر الأوروبي</p>
+      <input type="password" id="admin-pass" placeholder="كلمة مرور الأدمن" required />
+      <button type="submit">دخول</button>
+      <div id="login-err" class="err"></div>
+      <a href="/" class="back-link">العودة للرادار العام</a>
+    </form>
+  </div>
+
+  <div id="app" class="app hidden">
+    <aside class="sidebar">
+      <div class="logo">RFO <span>txAdmin</span></div>
+      <nav>
+        <button class="nav-btn active" data-tab="overview">لوحة التحكم</button>
+        <button class="nav-btn" data-tab="players">اللاعبون والرتب</button>
+        <button class="nav-btn" data-tab="armory">الأسلحة والسيارات</button>
+        <button class="nav-btn" data-tab="bans">الحظر والسجل</button>
+        <button class="nav-btn" data-tab="console">الكونسول المباشر</button>
+        <button class="nav-btn" data-tab="resources">سكربتات Lua 5.4</button>
+      </nav>
+      <div class="side-footer">
+        <a href="/" class="btn-outline">الرادار العام</a>
+        <button id="logout-btn" class="btn-danger">تسجيل خروج</button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="header">
+        <div>
+          <h2>إدارة سيرفر ميلانو الأوروبي</h2>
+          <small class="mono">port 30120 • 30Hz</small>
+        </div>
+        <div class="status-pills">
+          <span class="pill ok" id="pill-status">ONLINE</span>
+          <span class="pill" id="pill-db">MariaDB</span>
+          <span class="pill" id="pill-uptime">0s</span>
+        </div>
+      </header>
+
+      <section id="tab-overview" class="tab active">
+        <div class="kpis">
+          <div class="kpi"><span>المتصلون الآن</span><strong id="k-online">0 / 32</strong></div>
+          <div class="kpi"><span>إجمالي اللاعبين (DB)</span><strong id="k-players">0</strong></div>
+          <div class="kpi"><span>الجلسات المسجلة</span><strong id="k-sessions">0</strong></div>
+          <div class="kpi"><span>المحظورون</span><strong id="k-bans">0</strong></div>
+        </div>
+
+        <div class="box">
+          <h3>إرسال إعلان عام للسيرفر</h3>
+          <div class="row">
+            <input type="text" id="announce-input" placeholder="اكتب رسالة إعلان تظهر لكل اللاعبين..." />
+            <button id="announce-btn" class="btn-primary">إرسال الإعلان</button>
+          </div>
+        </div>
+
+        <div class="box">
+          <h3>إجراءات سريعة</h3>
+          <div class="row">
+            <button id="reload-lua-btn" class="btn-primary">إعادة تحميل سكربتات Lua 5.4</button>
+            <button id="refresh-btn" class="btn-outline">تحديث البيانات</button>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-players" class="tab">
+        <div class="box">
+          <h3>اللاعبون المتصلون حالياً وإدارة الرتب</h3>
+          <div class="table-wrap"><table>
+            <thead>
+              <tr>
+                <th>الاسم</th>
+                <th>الرول</th>
+                <th>IP</th>
+                <th>الإحداثيات</th>
+                <th>الصحة</th>
+                <th>إجراءات</th>
+              </tr>
+            </thead>
+            <tbody id="online-tbody"></tbody>
+          </table></div>
+        </div>
+      </section>
+
+      <section id="tab-armory" class="tab">
+        <div class="box">
+          <h3>إجراءات اللاعب، الرسبون، والأسلحة</h3>
+          <div class="row">
+            <select id="spawner-player" aria-label="اللاعب المستهدف"></select>
+            <button id="give-safe-loadout-btn" class="btn-primary">حزمة أسلحة آمنة (4)</button>
+            <button id="heal-fix-btn" class="btn-outline">علاج وإصلاح الشخصية</button>
+            <button id="safe-respawn-btn" class="btn-outline">رسبون آمن (Jason's House)</button>
+          </div>
+        </div>
+        <div class="box">
+          <h3>الأسلحة (Weapons)</h3>
+          <div class="row">
+            <input type="text" id="weapon-search" placeholder="ابحث عن سلاح (مثال: Duke, Kozlov, Pistol)..." />
+          </div>
+          <div id="weapons-grid" class="item-grid"></div>
+        </div>
+        <div class="box">
+          <h3>السيارات (Vehicles)</h3>
+          <div class="row">
+            <input type="text" id="vehicle-search" placeholder="ابحث عن سيارة (مثال: Emerus, Furia, Comet)..." />
+          </div>
+          <div id="vehicles-grid" class="item-grid"></div>
+        </div>
+      </section>
+
+      <section id="tab-bans" class="tab">
+        <div class="box">
+          <h3>قائمة الحظر النشطة (MariaDB)</h3>
+          <div class="table-wrap"><table>
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>الاسم</th>
+                <th>IP</th>
+                <th>السبب</th>
+                <th>التاريخ</th>
+                <th>إجراء</th>
+              </tr>
+            </thead>
+            <tbody id="bans-tbody"></tbody>
+          </table></div>
+        </div>
+        <div class="box">
+          <h3>آخر اللاعبين المسجلين في قاعدة البيانات</h3>
+          <div class="table-wrap"><table>
+            <thead>
+              <tr>
+                <th>الاسم</th>
+                <th>الرول</th>
+                <th>آخر IP</th>
+                <th>عدد الدخول</th>
+                <th>آخر ظهور</th>
+                <th>تعديل الرول</th>
+              </tr>
+            </thead>
+            <tbody id="history-tbody"></tbody>
+          </table></div>
+        </div>
+      </section>
+
+      <section id="tab-console" class="tab">
+        <div class="box">
+          <h3>Live Console</h3>
+          <pre id="console-box" class="console"></pre>
+          <div class="row">
+            <input type="text" id="cmd-input" placeholder="أمر سريع أو إعلان (مثال: say مرحباً بكم)" />
+            <button id="cmd-btn" class="btn-primary">تنفيذ</button>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-resources" class="tab">
+        <div class="box">
+          <h3>سكربتات Lua 5.4 المحمّلة</h3>
+          <ul id="lua-list" class="lua-list"></ul>
+          <button id="reload-lua-btn2" class="btn-primary">إعادة تحميل Lua 5.4</button>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="toast" class="toast hidden" role="alert"></div>
+  <script src="/admin.js"></script>
+</body>
+</html>

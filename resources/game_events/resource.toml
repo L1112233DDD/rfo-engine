@@ -1,0 +1,3 @@
+name = "game_events"
+server_scripts = ["server/main.lua"]
+client_scripts = ["client/events.lua"]
