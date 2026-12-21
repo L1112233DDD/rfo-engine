@@ -80,6 +80,116 @@ pub fn parse_relay(payload: &str) -> Option<(Uuid, Outfit)> {
     Some((sender, parse(rest)?))
 }
 
+/// Worn items read from the game, sent on the same event as version 2:
+/// `2|<model hex16>|<flags hex2>|<count hex2>|<count * (item hex8, variation hex8, category hex8)>`.
+/// Flag 1: the list is complete, so the receiver may take off categories that are not in it.
+pub const MAX_ITEMS: usize = 96;
+const CLOTHES_HEAD: usize = 25;
+const ITEM_LEN: usize = 24;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Item {
+    pub item: u32,
+    pub var: u32,
+    pub cat: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Clothes {
+    pub model: u64,
+    pub complete: bool,
+    pub items: Vec<Item>,
+}
+
+impl Clothes {
+    /// `None` when there is nothing valid to send.
+    pub fn encode(&self) -> Option<String> {
+        let n = self.items.len();
+        if self.model == 0 || n == 0 || n > MAX_ITEMS {
+            return None;
+        }
+        let mut s = format!("2|{:016X}|{:02X}|{n:02X}|", self.model, u8::from(self.complete));
+        for i in &self.items {
+            s.push_str(&format!("{:08X}{:08X}{:08X}", i.item, i.var, i.cat));
+        }
+        Some(s)
+    }
+
+    /// Same low-half comparison as [`Outfit::fits`].
+    pub fn fits(&self, ped_model: u64) -> bool {
+        ped_model != 0 && ped_model as u32 == self.model as u32
+    }
+}
+
+pub fn parse_clothes(payload: &str) -> Option<Clothes> {
+    let len = payload.len();
+    if !payload.is_ascii() || len < CLOTHES_HEAD + ITEM_LEN || len > CLOTHES_HEAD + ITEM_LEN * MAX_ITEMS {
+        return None;
+    }
+    let (head, body) = payload.split_at(CLOTHES_HEAD);
+    let mut parts = head.split('|');
+    if parts.next()? != "2" {
+        return None;
+    }
+    let model = hex(parts.next()?, 16)?;
+    let flags = hex(parts.next()?, 2)?;
+    let n = hex(parts.next()?, 2)? as usize;
+    if parts.next() != Some("") || model == 0 || flags > 1 || n == 0 || n > MAX_ITEMS || body.len() != n * ITEM_LEN {
+        return None;
+    }
+    let mut items: Vec<Item> = Vec::with_capacity(n);
+    for chunk in body.as_bytes().chunks_exact(ITEM_LEN) {
+        let word = |at: usize| {
+            let s = std::str::from_utf8(&chunk[at..at + 8]).ok()?;
+            u32::try_from(hex(s, 8)?).ok()
+        };
+        let it = Item { item: word(0)?, var: word(8)?, cat: word(16)? };
+        if it.item == 0 || it.var == 0 || items.iter().any(|x| x.item == it.item) {
+            return None;
+        }
+        items.push(it);
+    }
+    Some(Clothes { model, complete: flags == 1, items })
+}
+
+pub fn parse_clothes_relay(payload: &str) -> Option<(Uuid, Clothes)> {
+    if payload.len() > 37 + CLOTHES_HEAD + ITEM_LEN * MAX_ITEMS {
+        return None;
+    }
+    let (sender, rest) = payload.split_once('|')?;
+    let sender = Uuid::parse_str(sender).ok()?;
+    if sender.is_nil() {
+        return None;
+    }
+    Some((sender, parse_clothes(rest)?))
+}
+
+/// Key of one outfit-collection item: item hash in the low half, variation hash in the high half.
+/// [script native.cs:24184 `func_02151F` writes {int item, int variation}; variation "base" is
+/// joaat 0x44E21C90 | build 1794606036 | not verified live]
+pub fn item_key(item: u32, var: u32) -> u64 {
+    u64::from(item) | (u64::from(var) << 32)
+}
+
+/// What to take out of a replica's collection and what to put in.
+///
+/// An item goes out when the peer wears it in another variation, wears something else in its
+/// category, or (complete list only) wears nothing there and `keep` does not protect the category.
+pub fn dress_plan(have: &[Item], want: &[Item], complete: bool, keep: impl Fn(u32) -> bool) -> (Vec<u32>, Vec<Item>) {
+    let same = |a: &Item, b: &Item| a.item == b.item && a.var == b.var;
+    let remove = have
+        .iter()
+        .filter(|h| !want.iter().any(|w| same(w, h)))
+        .filter(|h| {
+            want.iter().any(|w| w.item == h.item || (h.cat != 0 && w.cat == h.cat))
+                || (complete && h.cat != 0 && !keep(h.cat))
+        })
+        .map(|h| h.item)
+        .collect();
+    let add = want.iter().filter(|w| !have.iter().any(|h| same(w, h))).copied().collect();
+    (remove, add)
+}
+
 /// What has been tried on one replica ped.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ApplyState {
@@ -179,6 +289,42 @@ mod tests {
         assert!(s.wants(ped, 6, 90_000));
     }
 
+    #[test]
+    fn clothes_round_trip_and_bounds() {
+        let it = |n: u32| Item { item: n, var: 0x44E2_1C90, cat: 0x864B_03AE };
+        let c = Clothes { model: LUCIA, complete: true, items: vec![it(1), it(2)] };
+        let wire = c.encode().unwrap();
+        assert_eq!(wire.len(), CLOTHES_HEAD + 2 * ITEM_LEN);
+        assert_eq!(parse_clothes(&wire), Some(c.clone()));
+        let sender = Uuid::from_u128(9);
+        assert_eq!(parse_clothes_relay(&format!("{sender}|{wire}")), Some((sender, c.clone())));
+        assert_eq!(parse(&wire), None);
+        assert_eq!(parse_clothes("1|6B13B6B43F959856|8AB4E6C3"), None);
+
+        let full = Clothes { items: (1..=MAX_ITEMS as u32).map(it).collect(), ..c.clone() };
+        let big = full.encode().unwrap();
+        assert!(big.len() + 37 <= 4096, "server cuts event payloads at 4096 chars");
+        assert_eq!(parse_clothes(&big), Some(full));
+        let over = Clothes { items: (1..=MAX_ITEMS as u32 + 1).map(it).collect(), ..c.clone() };
+        assert_eq!(over.encode(), None);
+
+        let zero = Clothes { items: vec![it(0)], ..c.clone() }.encode().unwrap();
+        let twice = Clothes { items: vec![it(1), it(1)], ..c.clone() }.encode().unwrap();
+        for bad in [
+            zero,
+            twice,
+            wire[..wire.len() - 1].to_owned(),
+            format!("{wire}0"),
+            wire.replacen("|02|", "|03|", 1),
+            wire.replacen("|01|", "|02|", 1),
+            format!("{}+", &wire[..wire.len() - 1]),
+            "é".repeat(30),
+            "A".repeat(100_000),
+        ] {
+            assert_eq!(parse_clothes(&bad), None);
+        }
+    }
+
     /// Runs the real server script against a stand-in `rfo` table.
     #[test]
     fn server_relay_script() {
@@ -223,9 +369,57 @@ mod tests {
             now = now + 5000
             net["rfo:outfit_sync"]("B")
             assert(#sent == 3)
+
+            local c = "2|6B13B6B43F959856|01|01|0000000144E21C90864B03AE"
+            net["rfo:outfit"]("C", "n", c:sub(1, -2))
+            net["rfo:outfit"]("C", "n", (c:gsub("|01|01|", "|01|02|")))
+            assert(#sent == 3)
+            net["rfo:outfit"]("C", "n", a)
+            net["rfo:outfit"]("C", "n", c)
+            assert(#sent == 5 and sent[4] == "*|C|" .. a and sent[5] == "*|C|" .. c)
+            net["rfo:outfit_sync"]("D")
+            assert(#sent == 7)
             "#,
         )
         .exec()
         .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod dress_tests {
+    use super::*;
+
+    fn it(item: u32, var: u32, cat: u32) -> Item {
+        Item { item, var, cat }
+    }
+
+    #[test]
+    fn key_is_item_low_variation_high() {
+        assert_eq!(item_key(0x1122_3344, 0x44E2_1C90), 0x44E2_1C90_1122_3344);
+    }
+
+    #[test]
+    fn plan_replaces_and_strips() {
+        let have = [it(1, 10, 100), it(2, 10, 200), it(3, 10, 300), it(4, 10, 400), it(5, 10, 500)];
+        let want = [it(1, 10, 100), it(9, 10, 200), it(3, 11, 300)];
+        let (remove, add) = dress_plan(&have, &want, true, |c| c == 500);
+        assert_eq!(remove, vec![2, 3, 4]);
+        assert_eq!(add, vec![it(9, 10, 200), it(3, 11, 300)]);
+    }
+
+    #[test]
+    fn plan_keeps_unmatched_when_list_is_partial() {
+        let have = [it(4, 10, 400)];
+        let (remove, add) = dress_plan(&have, &[it(1, 10, 100)], false, |_| false);
+        assert!(remove.is_empty());
+        assert_eq!(add, vec![it(1, 10, 100)]);
+    }
+
+    #[test]
+    fn plan_is_empty_for_identical_lists() {
+        let have = [it(1, 10, 100)];
+        let (remove, add) = dress_plan(&have, &have, true, |_| false);
+        assert!(remove.is_empty() && add.is_empty());
     }
 }

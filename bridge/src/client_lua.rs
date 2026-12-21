@@ -111,7 +111,9 @@ impl ClientLuaVm {
         for sc in scripts {
             let chunk_name = format!("{}/client:{}", sc.resource, sc.name);
             arm_budget(&lua);
-            match lua.load(&sc.code).set_name(&chunk_name).exec() {
+            crate::watch::label(format_args!("{chunk_name}"));
+            let chunk = lua.load(&sc.code).set_name(&chunk_name);
+            match crate::vicehook::timed("lua_chunk", || chunk.exec()) {
                 Ok(()) => {
                     ok_count += 1;
                     crate::log_line(&format!("[Client Lua] Loaded {chunk_name}"));
@@ -136,7 +138,8 @@ impl ClientLuaVm {
         for pair in list.sequence_values::<Function>() {
             if let Ok(func) = pair {
                 arm_budget(lua);
-                if let Err(e) = func.call::<()>(payload) {
+                crate::watch::label(format_args!("event {event}"));
+                if let Err(e) = crate::vicehook::timed("lua_event", || func.call::<()>(payload)) {
                     crate::log_line(&format!("[Client Lua] net event '{event}' error: {e}"));
                 }
             }
@@ -154,7 +157,13 @@ impl ClientLuaVm {
         for pair in hooks.sequence_values::<Function>() {
             if let Ok(func) = pair {
                 arm_budget(lua);
-                if let Err(e) = func.call::<()>(()) {
+                let info = func.info();
+                crate::watch::label(format_args!(
+                    "{}:{}",
+                    info.source.as_deref().unwrap_or("?"),
+                    info.line_defined.unwrap_or(0)
+                ));
+                if let Err(e) = crate::vicehook::timed("lua_hook", || func.call::<()>(())) {
                     crate::log_line(&format!("[Client Lua] tick error: {e}"));
                 }
             }
@@ -387,6 +396,7 @@ fn register_client_api(lua: &Lua) -> mlua::Result<()> {
     game.set(
         "catalog",
         lua.create_function(|lua, ()| {
+            let _at = crate::watch::mark("lua_catalog");
             let cat = Catalog::load();
             let mut w_cats: Vec<(String, Vec<rfo_shared::CatalogWeapon>)> = Vec::new();
             for w in cat.weapons {

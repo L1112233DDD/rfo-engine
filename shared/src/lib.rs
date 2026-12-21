@@ -73,6 +73,9 @@ pub struct RfoConfig {
     /// No ambient traffic or pedestrians while connected, so every player sees the same streets.
     #[serde(default = "default_true")]
     pub suppress_ambient: bool,
+    /// Reads and replicates worn items through game functions verified for build 1794606036.
+    #[serde(default = "default_true")]
+    pub sync_clothing: bool,
 }
 fn default_true() -> bool { true }
 impl Default for RfoConfig {
@@ -92,6 +95,7 @@ impl Default for RfoConfig {
             auto_inject_bridge: true,
             extra_dlls: vec![extracted::ODEN_MODMENU_GAME.into()],
             suppress_ambient: true,
+            sync_clothing: true,
         }
     }
 }

@@ -72,6 +72,56 @@ pub struct Link {
     pub tx_udp: bool,
 }
 
+/// A frame section longer than this is logged.
+pub const SLOW_SECTION_MS: f32 = 40.0;
+const SLOW_REPEAT_MS: u64 = 5000;
+
+#[derive(Default)]
+struct SlowEntry {
+    next_ms: u64,
+    hidden: u32,
+    hidden_max_ms: f32,
+}
+
+/// One line per slow section per `SLOW_REPEAT_MS`; the ones in between are counted.
+pub struct SlowLog {
+    sections: BTreeMap<&'static str, SlowEntry>,
+}
+
+impl SlowLog {
+    pub const fn new() -> Self {
+        Self { sections: BTreeMap::new() }
+    }
+
+    /// `frames` is how many game frames passed inside the section: above 0 it yielded.
+    pub fn note(
+        &mut self,
+        section: &'static str,
+        now_ms: u64,
+        wall_ms: f32,
+        cpu_ms: Option<f32>,
+        frames: Option<u32>,
+    ) -> Option<String> {
+        if !(wall_ms > SLOW_SECTION_MS) {
+            return None;
+        }
+        let e = self.sections.entry(section).or_default();
+        if now_ms < e.next_ms {
+            e.hidden += 1;
+            e.hidden_max_ms = e.hidden_max_ms.max(wall_ms);
+            return None;
+        }
+        let cpu = cpu_ms.map_or("?".to_string(), |v| format!("{v:.0}"));
+        let frames = frames.map_or("?".to_string(), |v| v.to_string());
+        let mut line = format!("diag slow section={section} ms={wall_ms:.0} cpu_ms={cpu} game_frames={frames}");
+        if e.hidden > 0 {
+            line.push_str(&format!(" unlogged={} unlogged_max_ms={:.0}", e.hidden, e.hidden_max_ms));
+        }
+        *e = SlowEntry { next_ms: now_ms + SLOW_REPEAT_MS, ..SlowEntry::default() };
+        Some(line)
+    }
+}
+
 #[derive(Default)]
 pub struct Diag {
     peers: Option<HashMap<Uuid, Peer>>,
@@ -147,6 +197,19 @@ impl Diag {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_sections_are_rate_limited_per_name() {
+        let mut s = SlowLog::new();
+        assert_eq!(s.note("a", 1_000, 40.0, None, None), None);
+        assert_eq!(
+            s.note("a", 1_000, 362.0, Some(0.0), Some(0)).unwrap(),
+            "diag slow section=a ms=362 cpu_ms=0 game_frames=0"
+        );
+        assert_eq!(s.note("a", 2_000, 370.0, Some(0.0), Some(0)), None);
+        assert!(s.note("b", 2_000, 50.0, None, None).unwrap().ends_with("cpu_ms=? game_frames=?"));
+        assert!(s.note("a", 6_000, 50.0, None, None).unwrap().ends_with("unlogged=1 unlogged_max_ms=370"));
+    }
 
     #[test]
     fn report_covers_the_window_and_resets() {

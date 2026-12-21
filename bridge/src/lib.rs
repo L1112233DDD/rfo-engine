@@ -1,12 +1,15 @@
 ﻿#![cfg(windows)]
 
 mod client_lua;
+mod clothing;
 mod diag;
 mod logic;
 mod outfit;
+mod watch;
 
 use logic::{
-    find_vehicle_host, vehicle_drive_velocity, Cadence, ClockSync, EntityStore, InterpBuffer, ReadyGate, ShotLatch, SnapshotAssembler,
+    find_vehicle_host, goto_lead_m, vehicle_drive_velocity, vehicle_snap_m, AdaptiveDelay, Cadence, ClockSync, EntityStore,
+    InterpBuffer, ReadyGate, ShotLatch, SnapshotAssembler, WarpGate, GOTO_REISSUE_M,
     SnapshotSample, TaskGoal, TaskThrottle, UdpLink, VehCandidate, VehHost, VelocityEstimator, TASK_MOVE_M,
 };
 
@@ -29,15 +32,18 @@ use std::thread;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 use windows::core::{ PCSTR, PCWSTR };
-use windows::Win32::Foundation::{BOOL, HMODULE, TRUE};
+use windows::Win32::Foundation::{BOOL, FILETIME, HMODULE, TRUE};
 use windows::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleA, GetProcAddress, LoadLibraryW,
 };
 use windows::Win32::System::SystemServices::{DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH};
-use windows::Win32::System::Threading::{CreateThread, THREAD_CREATION_FLAGS};
+use windows::Win32::System::Threading::{
+    CreateThread, GetCurrentThread, GetThreadTimes, THREAD_CREATION_FLAGS,
+};
 
 mod natives {
     pub const PLAYER_PED_ID: u64 = 0x6471_f11f_f69d_8a77;
+    pub const GET_FRAME_COUNT: u64 = 0x030e_ff3e_8820_56a7; // ViceHook.dll name table, corroborated () -> int
     pub const GET_ENTITY_COORDS: u64 = 0x6c66_0bb2_5792_a0f9;
     pub const GET_ENTITY_HEADING: u64 = 0x91d0_aaf8_3dcf_226a;
     pub const GET_ENTITY_HEALTH: u64 = 0x158c_3f08_7dc9_7878;
@@ -154,6 +160,18 @@ mod natives {
     pub const SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0x03d8_4ecc_9f9c_8b14; // corroborated
     pub const SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0x6f1e_15f3_e06e_2bbb; // corroborated
     pub const SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0xc729_e2b5_0120_5689; // corroborated
+
+    // Ids present in the ViceHook name table; names, argument types and call shapes from the game's
+    // decompiled scripts. [build 1794606036 | file:line per constant | not verified live]
+    pub const REQUEST_OUTFIT_COLLECTION: u64 = 0xf3c8_7e2f_9f2f_f6b1; // gamemodes.cs:67170 () -> int
+    pub const COPY_PED_OUTFIT_TO_COLLECTION: u64 = 0xb50c_7619_ae6b_8700; // gamemodes.cs:67171 (ped, int)
+    pub const FORCE_APPLY_OUTFIT_FROM_COLLECTION_TO_PED: u64 = 0x445e_49c5_5e96_bd9e; // gamemodes.cs:67174 (int, any, ped, int)
+    pub const INSERT_OUTFIT_COLLECTION_ITEM: u64 = 0x7022_29c7_0178_11f7; // gamemodes.cs:151888 (int, item key)
+    pub const REMOVE_OUTFIT_COLLECTION_ITEM: u64 = 0x0154_5934_1c6a_1f83; // 0x9EDAAB12.cs:262152 (int, item hash)
+    pub const RELEASE_OUTFIT_COLLECTION: u64 = 0x8d7f_c247_5110_7432; // gamemodes.cs:67181 (int)
+    pub const SET_PED_CAN_RAGDOLL_FROM_PLAYER_IMPACT: u64 = 0x16f5_45da_2066_c11a; // 0x0253CA49.cs:175 (ped, false)
+    pub const SET_PED_CAN_PLAY_AMBIENT_ANIMS: u64 = 0x66da_58f1_9c8c_2ecb; // 0x1EADE3C7.cs:5836 (ped, false)
+    pub const SET_PED_CAN_PLAY_AMBIENT_BASE_ANIMS: u64 = 0xeada_b8bf_f14f_a7a2; // 0x4558298E.cs:2779 (ped, false)
 }
 
 /// Verified ground-surveyed fallback spawn point (Jason's House, Key Lento) for txAdmin Safe Respawn
@@ -372,11 +390,12 @@ fn sample_remote_peers() -> Vec<RemotePeerTarget> {
     if let Some((snaps, clock)) = source {
         let now = now_ms();
         let rtt_ms = CURRENT_PING_MS.load(Ordering::Relaxed) as u64;
-        let (render_time, offset) = clock
-            .lock()
-            .map(|c| (c.render_time(now, rtt_ms), c.offset_ms()))
-            .unwrap_or((now, 0));
         if let Ok(mut sync) = snaps.lock() {
+            let delay = sync.delay.step();
+            let (render_time, offset) = clock
+                .lock()
+                .map(|c| (c.render_time(now, rtt_ms, delay), c.offset_ms()))
+                .unwrap_or((now, 0));
             sync.tracks.retain(|_, tr| now.saturating_sub(tr.last_seen_ms) < 6000);
             out.reserve(sync.tracks.len());
             for (pid, tr) in sync.tracks.iter() {
@@ -414,8 +433,32 @@ static PEER_OUTFITS: Mutex<Vec<(Uuid, outfit::Outfit)>> = Mutex::new(Vec::new())
 /// What the local player last put on through `game.set_outfit`; survives reconnects.
 static LOCAL_OUTFIT: Mutex<Option<outfit::Outfit>> = Mutex::new(None);
 
+/// `sync_clothing` from rfo.toml.
+static SYNC_CLOTHING: AtomicBool = AtomicBool::new(true);
+/// Worn items of the other players, and of this one as last read from the game.
+static PEER_CLOTHES: Mutex<Vec<(Uuid, outfit::Clothes)>> = Mutex::new(Vec::new());
+static LOCAL_CLOTHES: Mutex<Option<String>> = Mutex::new(None);
+
+fn peer_clothes(id: Uuid) -> Option<outfit::Clothes> {
+    PEER_CLOTHES
+        .lock()
+        .ok()
+        .and_then(|l| l.iter().find(|(p, _)| *p == id).map(|(_, c)| c.clone()))
+}
+
 /// Payload comes from another player by way of the server: anything malformed is dropped.
 fn store_peer_outfit(payload: &str) {
+    if let Some((id, c)) = outfit::parse_clothes_relay(payload) {
+        if id != current_my_id() {
+            if let Ok(mut list) = PEER_CLOTHES.lock() {
+                list.retain(|(p, _)| *p != id);
+                if list.len() < rfo_shared::MAX_PLAYERS * 2 {
+                    list.push((id, c));
+                }
+            }
+        }
+        return;
+    }
     let Some((id, o)) = outfit::parse_relay(payload) else {
         return;
     };
@@ -438,6 +481,9 @@ fn peer_outfit(id: Uuid) -> Option<outfit::Outfit> {
 }
 
 fn send_local_outfit() {
+    if let Some(wire) = LOCAL_CLOTHES.lock().ok().and_then(|g| g.clone()) {
+        queue_outbound_lua_event(outfit::EVENT.into(), wire);
+    }
     if let Some(o) = LOCAL_OUTFIT.lock().ok().and_then(|g| *g) {
         queue_outbound_lua_event(outfit::EVENT.into(), o.encode());
     }
@@ -540,6 +586,8 @@ pub(crate) mod vicehook {
     /// al is the result. Script thread only; yields up to 300 frames while the outfit streams.
     /// [disassembly of the export, VODKA\mods\ViceHook.dll | game v1.0.2.1 | not verified live]
     type FnOutfitApply = unsafe extern "C" fn(*const [u64; 2], u32) -> bool;
+    /// `void* getGameBase()`: the game image ViceHook runs on.
+    type FnGetGameBase = unsafe extern "C" fn() -> usize;
     type FnMapMarkerAdd = unsafe extern "C" fn(*const [f32; 3], u32) -> i32;
     type FnMapMarkerMove = unsafe extern "C" fn(i32, *const [f32; 3]) -> bool;
     type FnMapMarkerScale = unsafe extern "C" fn(i32, f32) -> bool;
@@ -579,6 +627,7 @@ pub(crate) mod vicehook {
         spawn_vehicle: Option<FnSpawnVehicle>,
         spawn_ped: Option<FnSpawnPed>,
         outfit_apply: Option<FnOutfitApply>,
+        get_game_base: Option<FnGetGameBase>,
         map_marker_add: Option<FnMapMarkerAdd>,
         map_marker_move: Option<FnMapMarkerMove>,
         map_marker_scale: Option<FnMapMarkerScale>,
@@ -700,6 +749,7 @@ pub(crate) mod vicehook {
             if outfit_apply.is_none() {
                 log_line("ViceHook has no outfitApply export, outfit sync disabled");
             }
+            let get_game_base = proc::<FnGetGameBase>(hvh, b"getGameBase\0");
             let map_marker_add = proc::<FnMapMarkerAdd>(hvh, b"mapMarkerAdd\0");
             let map_marker_move = proc::<FnMapMarkerMove>(hvh, b"mapMarkerMove\0");
             let map_marker_scale = proc::<FnMapMarkerScale>(hvh, b"mapMarkerScale\0");
@@ -747,6 +797,7 @@ pub(crate) mod vicehook {
                 spawn_vehicle,
                 spawn_ped,
                 outfit_apply,
+                get_game_base,
                 map_marker_add,
                 map_marker_move,
                 map_marker_scale,
@@ -825,6 +876,7 @@ pub(crate) mod vicehook {
     }
 
     pub fn lua_is_key_down(vk: i32) -> bool {
+        let _at = crate::watch::mark("lua_is_key_down");
         if !(0..256).contains(&vk) {
             return false;
         }
@@ -835,6 +887,7 @@ pub(crate) mod vicehook {
     }
 
     pub fn lua_block_key(vk: i32) {
+        let _at = crate::watch::mark("lua_block_key");
         if let Some(api) = API.get() {
             if let Some(f) = api.block_game_key {
                 unsafe { f(vk) };
@@ -843,6 +896,7 @@ pub(crate) mod vicehook {
     }
 
     pub fn lua_draw_rect(x: f32, y: f32, w: f32, h: f32, rgba: u32) {
+        let _at = crate::watch::mark("lua_draw_rect");
         if let Some(api) = API.get() {
             if let Some(f) = api.draw_rect {
                 unsafe { f(x, y, w, h, rgba) };
@@ -851,6 +905,7 @@ pub(crate) mod vicehook {
     }
 
     pub fn lua_draw_blur(x: f32, y: f32, w: f32, h: f32, amount: f32, tint_rgba: u32) {
+        let _at = crate::watch::mark("lua_draw_blur");
         if let Some(api) = API.get() {
             if let Some(f) = api.draw_blur {
                 unsafe { f(x, y, w, h, amount, tint_rgba) };
@@ -859,6 +914,7 @@ pub(crate) mod vicehook {
     }
 
     pub fn lua_set_grayscale_fx(enabled: bool) {
+        let _at = crate::watch::mark("lua_set_grayscale_fx");
         if !enabled {
             if let Some(api) = API.get() {
                 if let Some(tc) = api.timecycle_clear {
@@ -869,6 +925,8 @@ pub(crate) mod vicehook {
     }
 
     pub fn lua_draw_text(s: &str, x: f32, y: f32, scale: f32, rgba: u32, align: i32) {
+        let _at = crate::watch::mark("lua_draw_text");
+        crate::watch::detail(format_args!("text={s:?}"));
         if let Some(api) = API.get() {
             if let Some(f) = api.draw_text {
                 if let Ok(cs) = CString::new(s) {
@@ -879,6 +937,8 @@ pub(crate) mod vicehook {
     }
 
     pub fn lua_notify(msg: &str) {
+        let _at = crate::watch::mark("lua_notify");
+        crate::watch::detail(format_args!("notify={msg:?}"));
         if let Some(api) = API.get() {
             unsafe { notify(api, msg) };
         }
@@ -887,6 +947,7 @@ pub(crate) mod vicehook {
     static BLIPS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 
     pub fn lua_map_add_blip(x: f32, y: f32, z: f32, sprite: u32) -> i32 {
+        let _at = crate::watch::mark("lua_map_add_blip");
         if let Some(api) = API.get() {
             if let Some(f) = api.map_marker_add {
                 let pos = [x, y, z];
@@ -911,6 +972,7 @@ pub(crate) mod vicehook {
     }
 
     pub fn lua_map_move_blip(handle: i32, x: f32, y: f32, z: f32) -> bool {
+        let _at = crate::watch::mark("lua_map_move_blip");
         if handle == 0 {
             return false;
         }
@@ -924,6 +986,7 @@ pub(crate) mod vicehook {
     }
 
     pub fn lua_map_set_scale(handle: i32, scale: f32) -> bool {
+        let _at = crate::watch::mark("lua_map_set_scale");
         if handle == 0 {
             return false;
         }
@@ -936,6 +999,7 @@ pub(crate) mod vicehook {
     }
 
     pub fn lua_map_remove_blip(handle: i32) -> bool {
+        let _at = crate::watch::mark("lua_map_remove_blip");
         if handle == 0 {
             return false;
         }
@@ -950,35 +1014,49 @@ pub(crate) mod vicehook {
         false
     }
 
+    /// Last flow-node scan: (HUD objective at scan time, when, nodes).
+    static FLOW_NODES: std::sync::Mutex<Option<(String, u64, Vec<u32>)>> = std::sync::Mutex::new(None);
+
+    /// `getFlowActiveNodes` burns ~360 ms of the script thread (measured in game, 2026-12-21), so
+    /// it runs only when the HUD objective changes; otherwise the last result is returned.
     pub fn lua_story_active_nodes() -> Vec<u32> {
+        let _at = crate::watch::mark("lua_story_active_nodes");
         let Some(api) = API.get() else { return Vec::new() };
         let Some(f) = api.get_flow_active_nodes else { return Vec::new() };
-        let mut buf = [0u32; 64];
-        let count = unsafe { f(buf.as_mut_ptr(), 64) };
-        if count <= 0 {
-            Vec::new()
-        } else {
-            let n = (count as usize).min(buf.len());
-            buf[..n].to_vec()
+        let objective = lua_story_get_objective();
+        let now = crate::now_ms();
+        let Ok(mut cache) = FLOW_NODES.lock() else { return Vec::new() };
+        if let Some((seen, at, nodes)) = cache.as_ref() {
+            if !crate::logic::flow_rescan_due(seen, &objective, now.saturating_sub(*at)) {
+                return nodes.clone();
+            }
         }
+        let mut buf = [0u32; 64];
+        let count = timed_call("vh_flow_nodes", || unsafe { f(buf.as_mut_ptr(), 64) });
+        let nodes = buf[..(count.max(0) as usize).min(buf.len())].to_vec();
+        *cache = Some((objective, now, nodes.clone()));
+        nodes
     }
 
     pub fn lua_story_run_flow(cmd: &str) -> (bool, String) {
+        let _at = crate::watch::mark("lua_story_run_flow");
+        crate::watch::detail(format_args!("flow={cmd:?}"));
         let Some(api) = API.get() else { return (false, "no api".into()) };
         let Some(f) = api.flow_run else { return (false, "no flowRun".into()) };
         let Ok(cstr) = CString::new(cmd) else { return (false, "invalid cmd".into()) };
         let mut out = vec![0i8; 2048];
-        let ok = unsafe { f(cstr.as_ptr(), out.as_mut_ptr(), out.len() as i32) };
+        let ok = timed_call("vh_flow_run", || unsafe { f(cstr.as_ptr(), out.as_mut_ptr(), out.len() as i32) });
         let len = out.iter().position(|&b| b == 0).unwrap_or(out.len());
         let bytes: Vec<u8> = out[..len].iter().map(|&b| b as u8).collect();
         (ok, String::from_utf8_lossy(&bytes).trim().to_string())
     }
 
     pub fn lua_story_get_objective() -> String {
+        let _at = crate::watch::mark("lua_story_get_objective");
         let Some(api) = API.get() else { return String::new() };
         let Some(f) = api.hud_objective_get else { return String::new() };
         let mut out = [0i8; 512];
-        let n = unsafe { f(out.as_mut_ptr(), out.len() as u32) };
+        let n = timed_call("vh_hud_objective_get", || unsafe { f(out.as_mut_ptr(), out.len() as u32) });
         if n <= 0 {
             return String::new();
         }
@@ -989,25 +1067,27 @@ pub(crate) mod vicehook {
     }
 
     pub fn lua_story_set_objective(text: &str, duration_ms: u32) -> bool {
+        let _at = crate::watch::mark("lua_story_set_objective");
         let Some(api) = API.get() else { return false };
         let Some(f) = api.hud_objective else { return false };
         let clean: String = text.chars().take(200).collect();
         let Ok(cs) = CString::new(clean) else { return false };
-        unsafe { f(cs.as_ptr(), duration_ms.clamp(500, 55000)) }
+        timed_call("vh_hud_objective_set", || unsafe { f(cs.as_ptr(), duration_ms.clamp(500, 55000)) })
     }
 
     pub fn lua_story_protect_saves(protect: bool) {
+        let _at = crate::watch::mark("lua_story_protect_saves");
         let Some(api) = API.get() else { return };
         unsafe {
             let prev = HELD_SAVE_TOKEN.swap(0, Ordering::AcqRel);
             if prev != 0 {
                 if let Some(drop_fn) = api.drop_held_saves {
-                    drop_fn(prev);
+                    timed_call("vh_drop_saves", || drop_fn(prev));
                 }
             }
             if protect {
                 if let Some(hold_fn) = api.hold_game_saves {
-                    let tok = hold_fn(45000);
+                    let tok = timed_call("vh_hold_saves", || hold_fn(45000));
                     HELD_SAVE_TOKEN.store(tok, Ordering::Release);
                 }
             }
@@ -1015,6 +1095,7 @@ pub(crate) mod vicehook {
     }
 
     pub fn lua_story_get_env() -> (i32, i32, u32, Option<Vec3>) {
+        let _at = crate::watch::mark("lua_story_get_env");
         let Some(api) = API.get() else { return (12, 0, 0, None) };
         unsafe {
             let mut h = 12i32;
@@ -1053,6 +1134,7 @@ pub(crate) mod vicehook {
     }
 
     pub fn lua_story_set_env(hour: i32, minute: i32, weather_hash: u32) {
+        let _at = crate::watch::mark("lua_story_set_env");
         let Some(api) = API.get() else { return };
         unsafe {
             if (api.native_exists)(natives::SET_CLOCK_TIME) {
@@ -1181,12 +1263,14 @@ pub(crate) mod vicehook {
     }
 
     pub fn lua_money_get(kind: i32) -> i64 {
+        let _at = crate::watch::mark("lua_money_get");
         let Some(api) = API.get() else { return -1 };
         let Some(f) = api.money_get else { return -1 };
-        unsafe { f(kind) }
+        timed_call("vh_money_get", || unsafe { f(kind) })
     }
 
     pub fn lua_money_add(kind: i32, amount: i64) -> bool {
+        let _at = crate::watch::mark("lua_money_add");
         if amount == 0 {
             return true;
         }
@@ -1202,14 +1286,15 @@ pub(crate) mod vicehook {
                         return true;
                     }
                     let clamped = amount.min(room);
-                    return f(0, clamped);
+                    return timed_call("vh_money_add", || f(0, clamped));
                 }
             }
-            f(kind, amount)
+            timed_call("vh_money_add", || f(kind, amount))
         }
     }
 
     pub fn lua_set_char_freeze(freeze: bool) {
+        let _at = crate::watch::mark("lua_set_char_freeze");
         CHAR_SELECT_FREEZE.store(freeze, Ordering::Release);
         let Some(api) = API.get() else { return };
         unsafe {
@@ -1226,6 +1311,7 @@ pub(crate) mod vicehook {
     }
 
     pub fn lua_get_player_model() -> u64 {
+        let _at = crate::watch::mark("lua_get_player_model");
         let Some(api) = API.get() else { return 0 };
         unsafe {
             let Some(ped) = current_ped(api) else { return 0 };
@@ -1250,7 +1336,7 @@ pub(crate) mod vicehook {
         }
     }
 
-    pub fn lua_set_player_model(model_hash64: u64) -> bool {
+    fn set_player_model_now(model_hash64: u64) -> bool {
         if model_hash64 == 0 {
             return false;
         }
@@ -1275,7 +1361,7 @@ pub(crate) mod vicehook {
             let st = crate::current_live_state();
             let pos = [st.pos.x, st.pos.y, st.pos.z + 0.15];
             let mut new_ped = [0u64; 2];
-            if !sp(model_hash64, &pos, st.heading, &mut new_ped)
+            if !timed_call("vh_spawn_ped", || sp(model_hash64, &pos, st.heading, &mut new_ped))
                 || (new_ped[0] == 0 && new_ped[1] == 0)
             {
                 return false;
@@ -1308,7 +1394,7 @@ pub(crate) mod vicehook {
                         break;
                     }
                 }
-                (api.script_wait)(25);
+                wait(api, 25);
             }
 
             if switched {
@@ -1338,7 +1424,7 @@ pub(crate) mod vicehook {
                         heal_ped(api, new_ped);
                         break;
                     }
-                    (api.script_wait)(0);
+                    wait(api, 0);
                 }
                 if CHAR_SELECT_FREEZE.load(Ordering::Relaxed)
                     && (api.native_exists)(natives::FREEZE_ENTITY_POSITION)
@@ -1358,7 +1444,7 @@ pub(crate) mod vicehook {
     }
 
     /// Puts an outfit on the local ped and, only if the game took it, shares it with the session.
-    pub fn lua_set_outfit(id: u32) -> bool {
+    fn set_outfit_now(id: u32) -> bool {
         let Some(api) = API.get() else { return false };
         let Some(apply) = api.outfit_apply else { return false };
         if !crate::outfit::is_valid_id(id) {
@@ -1366,7 +1452,7 @@ pub(crate) mod vicehook {
         }
         unsafe {
             let Some(ped) = current_ped(api) else { return false };
-            if !apply(&ped, id) {
+            if !timed_call("vh_outfit_apply", || apply(&ped, id)) {
                 return false;
             }
         }
@@ -1394,7 +1480,7 @@ pub(crate) mod vicehook {
             {
                 continue;
             }
-            let ok = apply(&av.ped, o.id);
+            let ok = timed_call("vh_outfit_apply", || apply(&av.ped, o.id));
             av.outfit.record(av.ped, o.id, now_ms(), ok);
             if !ok {
                 log_line(&format!("outfit 0x{:08X} for peer {id} was not applied", o.id));
@@ -1437,6 +1523,7 @@ pub(crate) mod vicehook {
     }
 
     pub fn lua_apply_pvp_damage(dmg_pct: f32) -> bool {
+        let _at = crate::watch::mark("lua_apply_pvp_damage");
         if DOWNED_ACTIVE.load(Ordering::Relaxed) || GOD_MODE_ACTIVE.load(Ordering::Relaxed) {
             return false;
         }
@@ -1456,20 +1543,13 @@ pub(crate) mod vicehook {
             let cur_h = if !hp_ptr.is_null() { (*hp_ptr).max(0) as f32 } else { max_h };
             let delta = (dmg_pct.clamp(1.0, 100.0) / 100.0) * max_h;
             let next_h = (cur_h - delta).max(0.0) as i32;
-            (api.native_init)(natives::SET_ENTITY_HEALTH);
-            (api.native_push64)(ped[0]);
-            (api.native_push64)(ped[1]);
-            (api.native_push64)(next_h as u32 as u64);
-            (api.native_push64)(0);
-            (api.native_push64)(0);
-            (api.native_push64)(0);
-            (api.native_push64)(0);
-            (api.native_call)();
+            set_entity_health_handle(api, ped, next_h);
             true
         }
     }
 
     pub fn lua_use_nearest_scenario(radius: f32) -> bool {
+        let _at = crate::watch::mark("lua_use_nearest_scenario");
         let Some(api) = API.get() else { return false };
         unsafe {
             let Some(ped) = current_ped(api) else { return false };
@@ -1496,6 +1576,7 @@ pub(crate) mod vicehook {
     }
 
     pub fn lua_clear_ped_tasks() -> bool {
+        let _at = crate::watch::mark("lua_clear_ped_tasks");
         CUSTOM_SCENARIO_HASH.store(0, Ordering::Release);
         let Some(api) = API.get() else { return false };
         unsafe {
@@ -1529,16 +1610,16 @@ pub(crate) mod vicehook {
         }
     }
 
-    pub fn lua_give_weapon(hash: u32) -> bool {
+    fn give_weapon_now(hash: u32) -> bool {
         let Some(api) = API.get() else { return false };
         unsafe {
             let Some(ped) = current_ped(api) else { return false };
             let Some(gw) = api.give_weapon else { return false };
-            gw(&ped, hash)
+            timed_call("vh_give_weapon", || gw(&ped, hash))
         }
     }
 
-    pub fn lua_spawn_vehicle(hash: u64, warp: bool) -> bool {
+    fn spawn_vehicle_now(hash: u64, warp: bool) -> bool {
         let Some(api) = API.get() else { return false };
         unsafe {
             let Some(ped) = current_ped(api) else { return false };
@@ -1551,7 +1632,7 @@ pub(crate) mod vicehook {
                 st.pos.z + 0.4,
             ];
             let mut out_veh = [0u64; 2];
-            let ok = sv(hash, &spawn_pos, st.heading, &mut out_veh);
+            let ok = timed_call("vh_spawn_vehicle", || sv(hash, &spawn_pos, st.heading, &mut out_veh));
             if ok
                 && warp
                 && (out_veh[0] != 0 || out_veh[1] != 0)
@@ -1570,6 +1651,7 @@ pub(crate) mod vicehook {
     }
 
     pub fn lua_heal() -> bool {
+        let _at = crate::watch::mark("lua_heal");
         let Some(api) = API.get() else { return false };
         unsafe {
             let Some(ped) = current_ped(api) else { return false };
@@ -1579,6 +1661,7 @@ pub(crate) mod vicehook {
     }
 
     pub fn lua_unstuck_revive(x: Option<f32>, y: Option<f32>, z: Option<f32>) -> bool {
+        let _at = crate::watch::mark("lua_unstuck_revive");
         let was_downed = DOWNED_ACTIVE.swap(false, Ordering::AcqRel);
         if was_downed {
             lua_set_grayscale_fx(false);
@@ -1606,6 +1689,10 @@ pub(crate) mod vicehook {
     }
 
     pub fn lua_teleport(x: f32, y: f32, z: f32) -> bool {
+        let _at = crate::watch::mark("lua_teleport");
+        if model_pending() {
+            return defer(Deferred::Teleport(x, y, z));
+        }
         let was_downed = DOWNED_ACTIVE.swap(false, Ordering::AcqRel);
         if was_downed {
             lua_set_grayscale_fx(false);
@@ -1629,6 +1716,7 @@ pub(crate) mod vicehook {
     }
 
     pub fn lua_set_invincible(enabled: bool) -> bool {
+        let _at = crate::watch::mark("lua_set_invincible");
         GOD_MODE_ACTIVE.store(enabled, Ordering::Release);
         let Some(api) = API.get() else { return false };
         unsafe {
@@ -1648,6 +1736,7 @@ pub(crate) mod vicehook {
     }
 
     pub fn lua_clear_wanted() -> bool {
+        let _at = crate::watch::mark("lua_clear_wanted");
         let Some(api) = API.get() else { return false };
         unsafe {
             let Some(ped) = current_ped(api) else { return false };
@@ -1662,6 +1751,7 @@ pub(crate) mod vicehook {
     }
 
     pub fn lua_reset_arrest() -> bool {
+        let _at = crate::watch::mark("lua_reset_arrest");
         let Some(api) = API.get() else { return false };
         unsafe {
             let Some(ped) = current_ped(api) else { return false };
@@ -1708,6 +1798,7 @@ pub(crate) mod vicehook {
     }
 
     pub fn lua_set_downed(enabled: bool) -> bool {
+        let _at = crate::watch::mark("lua_set_downed");
         DOWNED_ACTIVE.store(enabled, Ordering::Release);
         lua_set_grayscale_fx(enabled);
         if let Ok(mut st) = LIVE_STATE.lock() {
@@ -1747,17 +1838,7 @@ pub(crate) mod vicehook {
                     (api.native_push64)(ped[1]);
                     (api.native_call)();
                 }
-                if (api.native_exists)(natives::SET_ENTITY_HEALTH) {
-                    (api.native_init)(natives::SET_ENTITY_HEALTH);
-                    (api.native_push64)(ped[0]);
-                    (api.native_push64)(ped[1]);
-                    (api.native_push64)(115);
-                    (api.native_push64)(0);
-                    (api.native_push64)(0);
-                    (api.native_push64)(0);
-                    (api.native_push64)(0);
-                    (api.native_call)();
-                }
+                set_entity_health_handle(api, ped, 115);
                 if (api.native_exists)(natives::SET_ENTITY_INVINCIBLE) {
                     (api.native_init)(natives::SET_ENTITY_INVINCIBLE);
                     (api.native_push64)(ped[0]);
@@ -1787,6 +1868,184 @@ pub(crate) mod vicehook {
             }
             true
         }
+    }
+
+    static SLOW_LOG: Mutex<crate::diag::SlowLog> = Mutex::new(crate::diag::SlowLog::new());
+
+    /// Frames known to have passed while this thread waited, inside `wait` or a ViceHook call.
+    static WAITED_FRAMES: AtomicU32 = AtomicU32::new(0);
+
+    unsafe fn frame_count(api: &Api) -> Option<u32> {
+        if !(api.native_exists)(natives::GET_FRAME_COUNT) {
+            return None;
+        }
+        let p = call0(api, natives::GET_FRAME_COUNT) as *const u32;
+        (!p.is_null()).then(|| *p)
+    }
+
+    /// Kernel plus user time of this thread, in the scheduler's steps of about 16 ms.
+    fn thread_cpu_ms() -> Option<f64> {
+        let mut t = [FILETIME::default(); 4];
+        let [created, exited, kernel, user] = &mut t;
+        // SAFETY: the pseudo handle is always valid and the four outputs are locals.
+        unsafe { GetThreadTimes(GetCurrentThread(), created, exited, kernel, user).ok()? };
+        let ticks = |f: &FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
+        Some((ticks(kernel) + ticks(user)) as f64 / 10_000.0)
+    }
+
+    /// Names `section` for the watchdog and logs it when it takes too long. Script thread only.
+    pub(crate) fn timed<T>(section: &'static str, f: impl FnOnce() -> T) -> T {
+        let _at = crate::watch::mark(section);
+        let waited = WAITED_FRAMES.load(Ordering::Relaxed);
+        let cpu = thread_cpu_ms();
+        let start = Instant::now();
+        let out = f();
+        let wall_ms = start.elapsed().as_secs_f32() * 1000.0;
+        if wall_ms > crate::diag::SLOW_SECTION_MS {
+            let cpu_ms = cpu.zip(thread_cpu_ms()).map(|(a, b)| (b - a) as f32);
+            let frames = WAITED_FRAMES.load(Ordering::Relaxed).wrapping_sub(waited);
+            let line = SLOW_LOG.lock().ok().and_then(|mut l| l.note(section, now_ms(), wall_ms, cpu_ms, Some(frames)));
+            if let Some(mut line) = line {
+                if section.starts_with("lua_") {
+                    line.push_str(&format!(" lua={}", crate::watch::current_label()));
+                }
+                log_line(&line);
+            }
+        }
+        out
+    }
+
+    /// `timed` for a call into ViceHook, which may wait: the game's frame counter tells. `f` must not
+    /// hand back a pointer to a native's result.
+    pub(crate) fn timed_call<T>(section: &'static str, f: impl FnOnce() -> T) -> T {
+        let Some(api) = API.get() else { return f() };
+        timed(section, || {
+            // SAFETY: a no-argument native on the script thread, between other calls.
+            let before = unsafe { frame_count(api) };
+            let out = f();
+            // SAFETY: as above.
+            if let Some((a, b)) = before.zip(unsafe { frame_count(api) }) {
+                WAITED_FRAMES.fetch_add(b.wrapping_sub(a), Ordering::Relaxed);
+            }
+            out
+        })
+    }
+
+    /// `scriptWait` from inside a section.
+    unsafe fn wait(api: &Api, ms: u32) {
+        let _at = crate::watch::mark("script_wait");
+        (api.script_wait)(ms);
+        WAITED_FRAMES.fetch_add(1, Ordering::Relaxed);
+        crate::watch::beat();
+    }
+
+    /// Game calls a Lua script asked for. They may wait, so they run from the frame loop and never
+    /// inside the VM.
+    enum Deferred {
+        Weapon(u32),
+        Vehicle { hash: u64, warp: bool },
+        Model(u64),
+        Outfit(u32),
+        /// Only queued behind a model change, to keep the order the script asked for.
+        Teleport(f32, f32, f32),
+    }
+
+    const DEFERRED_CAP: usize = 16;
+    static DEFERRED: Mutex<VecDeque<Deferred>> = Mutex::new(VecDeque::new());
+
+    fn defer(call: Deferred) -> bool {
+        let Ok(mut q) = DEFERRED.lock() else { return false };
+        // Scrolling through characters asks for one model after another: only the last one counts.
+        if matches!(call, Deferred::Model(_)) && matches!(q.back(), Some(Deferred::Model(_))) {
+            q.pop_back();
+        }
+        if q.len() >= DEFERRED_CAP {
+            return false;
+        }
+        q.push_back(call);
+        true
+    }
+
+    fn model_pending() -> bool {
+        DEFERRED.lock().is_ok_and(|q| q.iter().any(|c| matches!(c, Deferred::Model(_))))
+    }
+
+    /// One per frame, so a loadout does not pile several waits into the same one.
+    unsafe fn run_deferred(api: &Api) {
+        // The lock is released before the call: it may wait.
+        let Some(call) = DEFERRED.lock().ok().and_then(|mut q| q.pop_front()) else { return };
+        match call {
+            Deferred::Weapon(hash) => {
+                if !give_weapon_now(hash) {
+                    log_line(&format!("giveWeapon 0x{hash:08x} failed"));
+                    notify(api, "RFO: weapon was not given");
+                }
+            }
+            Deferred::Vehicle { hash, warp } => {
+                if !spawn_vehicle_now(hash, warp) {
+                    log_line(&format!("spawnVehicle 0x{hash:x} failed"));
+                    notify(api, "RFO: vehicle could not be spawned");
+                }
+            }
+            Deferred::Model(hash) => {
+                if !set_player_model_now(hash) {
+                    log_line(&format!("set model 0x{hash:x} failed"));
+                    notify(api, "RFO: character model could not be loaded here");
+                }
+            }
+            Deferred::Outfit(id) => {
+                if !set_outfit_now(id) {
+                    log_line(&format!("outfit 0x{id:08X} was not applied"));
+                }
+            }
+            Deferred::Teleport(x, y, z) => {
+                lua_teleport(x, y, z);
+            }
+        }
+    }
+
+    pub fn lua_give_weapon(hash: u32) -> bool {
+        let _at = crate::watch::mark("lua_give_weapon");
+        crate::watch::detail(format_args!("weapon=0x{hash:08X}"));
+        let Some(api) = API.get() else { return false };
+        // SAFETY: script thread; reads the player ped.
+        let ready = api.give_weapon.is_some() && unsafe { current_ped(api) }.is_some();
+        ready && defer(Deferred::Weapon(hash))
+    }
+
+    pub fn lua_spawn_vehicle(hash: u64, warp: bool) -> bool {
+        let _at = crate::watch::mark("lua_spawn_vehicle");
+        crate::watch::detail(format_args!("vehicle=0x{hash:X}"));
+        let Some(api) = API.get() else { return false };
+        // SAFETY: script thread; reads the player ped.
+        let ready = api.spawn_vehicle.is_some() && unsafe { current_ped(api) }.is_some();
+        ready && defer(Deferred::Vehicle { hash, warp })
+    }
+
+    pub fn lua_set_player_model(model_hash64: u64) -> bool {
+        let _at = crate::watch::mark("lua_set_player_model");
+        crate::watch::detail(format_args!("model=0x{model_hash64:X}"));
+        let Some(api) = API.get() else { return false };
+        // SAFETY: script thread; reads the player ped and which natives exist.
+        let ready = model_hash64 != 0
+            && api.spawn_ped.is_some()
+            && unsafe {
+                current_ped(api).is_some()
+                    && (api.native_exists)(natives::CHANGE_PLAYER_TO_PED)
+                    && (api.native_exists)(natives::GET_PLAYER_INDEX)
+            };
+        ready && defer(Deferred::Model(model_hash64))
+    }
+
+    pub fn lua_set_outfit(id: u32) -> bool {
+        let _at = crate::watch::mark("lua_set_outfit");
+        crate::watch::detail(format_args!("outfit=0x{id:08X}"));
+        let Some(api) = API.get() else { return false };
+        // SAFETY: script thread; reads the player ped.
+        let ready = api.outfit_apply.is_some()
+            && crate::outfit::is_valid_id(id)
+            && unsafe { current_ped(api) }.is_some();
+        ready && defer(Deferred::Outfit(id))
     }
 
     unsafe fn call0(api: &Api, hash: u64) -> *mut u64 {
@@ -1834,17 +2093,7 @@ pub(crate) mod vicehook {
 
     unsafe fn heal_ped(api: &Api, ped: [u64; 2]) {
         let max_h = get_max_health(api, ped);
-        if (api.native_exists)(natives::SET_ENTITY_HEALTH) {
-            (api.native_init)(natives::SET_ENTITY_HEALTH);
-            (api.native_push64)(ped[0]);
-            (api.native_push64)(ped[1]);
-            (api.native_push64)(max_h as u32 as u64);
-            (api.native_push64)(0);
-            (api.native_push64)(0);
-            (api.native_push64)(0);
-            (api.native_push64)(0);
-            (api.native_call)();
-        }
+        set_entity_health_handle(api, ped, max_h);
         if (api.native_exists)(natives::CLEAR_PED_BLOOD_DAMAGE) {
             (api.native_init)(natives::CLEAR_PED_BLOOD_DAMAGE);
             (api.native_push64)(ped[0]);
@@ -1914,9 +2163,160 @@ pub(crate) mod vicehook {
         pvp_applied: Option<bool>,
         health: ReadyGate,
         move_task: TaskThrottle,
+        warp: WarpGate,
         engine_on_veh: [u64; 2],
         outfit: crate::outfit::ApplyState,
     }
+
+    unsafe fn push_all(api: &Api, args: &[u64]) {
+        for &a in args {
+            (api.native_push64)(a);
+        }
+    }
+
+    fn xy_bits(x: f32, y: f32) -> u64 {
+        u64::from(x.to_bits()) | (u64::from(y.to_bits()) << 32)
+    }
+
+    fn f_bits(v: f32) -> u64 {
+        u64::from(v.to_bits())
+    }
+
+    /// Walking style and last float are the constants every script call passes.
+    /// [0x02724635.cs:1139 | build 1794606036 | not verified live]
+    unsafe fn task_go_to(api: &Api, ped: [u64; 2], dest: Vec3, speed: f32) {
+        const WALKING_STYLE: u64 = 0x0010_4083;
+        (api.native_init)(natives::TASK_GO_TO_COORD_ANY_MEANS);
+        push_all(api, &[ped[0], ped[1], xy_bits(dest.x, dest.y), f_bits(dest.z), f_bits(speed), 0, 0, 0]);
+        push_all(api, &[WALKING_STYLE, f_bits(-1.0)]);
+        (api.native_call)();
+    }
+
+    /// (ped, coords, aim at, target radius, slow distance, nav flags, blend, firing pattern, entity).
+    /// There is no speed argument; the caller sets the move blend ratio.
+    /// [0x12A06BC0.cs:9439, 0x0045711D.cs:13549 | build 1794606036 | not verified live]
+    unsafe fn task_go_to_aiming(api: &Api, ped: [u64; 2], dest: Vec3, aim: Vec3) {
+        const FIRING_PATTERN_BURST_FIRE: u64 = joaat(b"firing_pattern_burst_fire") as u64;
+        (api.native_init)(natives::TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD);
+        push_all(api, &[ped[0], ped[1], xy_bits(dest.x, dest.y), f_bits(dest.z), xy_bits(aim.x, aim.y), f_bits(aim.z)]);
+        push_all(api, &[f_bits(1.0), f_bits(0.5), 0, 0, FIRING_PATTERN_BURST_FIRE, 0, 0]);
+        (api.native_call)();
+    }
+
+    /// (ped, target, 0, 0, combat flags -1, threat response 0).
+    /// [0x0417C7F5.cs:15215 | build 1794606036 | not verified live]
+    unsafe fn task_combat(api: &Api, ped: [u64; 2], target: [u64; 2]) {
+        (api.native_init)(natives::TASK_COMBAT_PED);
+        push_all(api, &[ped[0], ped[1], target[0], target[1], 0, 0, u64::from(u32::MAX), 0]);
+        (api.native_call)();
+    }
+
+    /// (ped, weapon, equip now, attach point, two bools, 4).
+    /// [0x557D0EB1.cs:11962 | build 1794606036 | not verified live]
+    unsafe fn set_current_weapon(api: &Api, ped: [u64; 2], weapon: u32) {
+        (api.native_init)(natives::SET_CURRENT_PED_WEAPON);
+        push_all(api, &[ped[0], ped[1], u64::from(weapon), 1, 0, 0, 0, 4]);
+        (api.native_call)();
+    }
+
+    /// Keeps a replica from reacting on its own, or hands those reactions back.
+    unsafe fn set_replica_lockdown(api: &Api, ped: [u64; 2], locked: bool) {
+        const TOGGLES: [(u64, &str); 3] = [
+            (natives::SET_PED_CAN_RAGDOLL_FROM_PLAYER_IMPACT, "SET_PED_CAN_RAGDOLL_FROM_PLAYER_IMPACT"),
+            (natives::SET_PED_CAN_PLAY_AMBIENT_ANIMS, "SET_PED_CAN_PLAY_AMBIENT_ANIMS"),
+            (natives::SET_PED_CAN_PLAY_AMBIENT_BASE_ANIMS, "SET_PED_CAN_PLAY_AMBIENT_BASE_ANIMS"),
+        ];
+        for (hash, name) in TOGGLES {
+            if has_native(api, hash, name) {
+                (api.native_init)(hash);
+                push_all(api, &[ped[0], ped[1], u64::from(!locked)]);
+                (api.native_call)();
+            }
+        }
+    }
+
+    /// Edits a replica's clothes through an outfit collection: copy what it wears, take out, put
+    /// in, apply, release. [gamemodes.cs:67170-67181, 151888 | build 1794606036 | not verified live]
+    unsafe fn dress_ped_native(
+        api: &Api,
+        ped: [u64; 2],
+        remove: &[u32],
+        add: &[crate::outfit::Item],
+    ) -> crate::clothing::Dress {
+        use crate::clothing::Dress;
+        const NEEDED: [(u64, &str); 6] = [
+            (natives::REQUEST_OUTFIT_COLLECTION, "_REQUEST_OUTFIT_COLLECTION"),
+            (natives::COPY_PED_OUTFIT_TO_COLLECTION, "_COPY_PED_OUTFIT_TO_COLLECTION"),
+            (natives::FORCE_APPLY_OUTFIT_FROM_COLLECTION_TO_PED, "_FORCE_APPLY_OUTFIT_FROM_COLLECTION_TO_PED"),
+            (natives::INSERT_OUTFIT_COLLECTION_ITEM, "_INSERT_OUTFIT_COLLECTION_ITEM"),
+            (natives::REMOVE_OUTFIT_COLLECTION_ITEM, "_REMOVE_OUTFIT_COLLECTION_ITEM"),
+            (natives::RELEASE_OUTFIT_COLLECTION, "_RELEASE_OUTFIT_COLLECTION"),
+        ];
+        // All or nothing: a collection that cannot be released must not be requested.
+        if NEEDED.iter().any(|&(hash, name)| !has_native(api, hash, name)) {
+            return Dress::Unavailable;
+        }
+        if !ped_exists(api, ped) {
+            return Dress::Refused;
+        }
+        let call = |hash: u64, args: &[u64]| -> i32 {
+            (api.native_init)(hash);
+            push_all(api, args);
+            let p = (api.native_call)() as *const i32;
+            if p.is_null() {
+                0
+            } else {
+                *p
+            }
+        };
+        (api.native_init)(natives::REQUEST_OUTFIT_COLLECTION);
+        let p = (api.native_call)() as *const i32;
+        if p.is_null() || *p == -1 || *p == 0 {
+            return Dress::Refused;
+        }
+        let coll = u64::from(*p as u32);
+        let mut ok = call(natives::COPY_PED_OUTFIT_TO_COLLECTION, &[ped[0], ped[1], coll]) != 0;
+        if ok {
+            for &item in remove {
+                call(natives::REMOVE_OUTFIT_COLLECTION_ITEM, &[coll, u64::from(item)]);
+            }
+            let mut refused = 0;
+            for it in add {
+                let key = crate::outfit::item_key(it.item, it.var);
+                if call(natives::INSERT_OUTFIT_COLLECTION_ITEM, &[coll, key]) == 0 {
+                    refused += 1;
+                }
+            }
+            if refused > 0 {
+                log_line(&format!("clothing sync: the game refused {refused} of {} items", add.len()));
+            }
+            ok = call(natives::FORCE_APPLY_OUTFIT_FROM_COLLECTION_TO_PED, &[coll, 0, ped[0], ped[1], 0]) != 0;
+        }
+        (api.native_init)(natives::RELEASE_OUTFIT_COLLECTION);
+        push_all(api, &[coll]);
+        (api.native_call)();
+        if ok {
+            Dress::Applied
+        } else {
+            Dress::Refused
+        }
+    }
+
+    const fn joaat(s: &[u8]) -> u32 {
+        let mut h: u32 = 0;
+        let mut i = 0;
+        while i < s.len() {
+            h = h.wrapping_add(s[i].to_ascii_lowercase() as u32);
+            h = h.wrapping_add(h << 10);
+            h ^= h >> 6;
+            i += 1;
+        }
+        h = h.wrapping_add(h << 3);
+        h ^= h >> 11;
+        h.wrapping_add(h << 15)
+    }
+
+    const _: () = assert!(joaat(b"base") == 0x44E2_1C90);
 
     unsafe fn set_entity_velocity(api: &Api, ent: [u64; 2], vx: f32, vy: f32, vz: f32) {
         if (api.native_exists)(natives::SET_ENTITY_VELOCITY)
@@ -1995,17 +2395,7 @@ pub(crate) mod vicehook {
                 (api.native_push64)(1000);
                 (api.native_call)();
             }
-            if (api.native_exists)(natives::SET_ENTITY_HEALTH) {
-                (api.native_init)(natives::SET_ENTITY_HEALTH);
-                (api.native_push64)(ped[0]);
-                (api.native_push64)(ped[1]);
-                (api.native_push64)(1000);
-                (api.native_push64)(0);
-                (api.native_push64)(0);
-                (api.native_push64)(0);
-                (api.native_push64)(0);
-                (api.native_call)();
-            }
+            set_entity_health_handle(api, ped, 1000);
             if (api.native_exists)(natives::CLEAR_ENTITY_LAST_DAMAGE_ENTITY) {
                 (api.native_init)(natives::CLEAR_ENTITY_LAST_DAMAGE_ENTITY);
                 (api.native_push64)(ped[0]);
@@ -2368,6 +2758,7 @@ pub(crate) mod vicehook {
                 pvp_applied: None,
                 health: Default::default(),
                 move_task: Default::default(),
+                warp: Default::default(),
                 engine_on_veh: [0, 0],
                 outfit: Default::default(),
             });
@@ -2412,7 +2803,7 @@ pub(crate) mod vicehook {
                         if let Some(sv) = api.spawn_vehicle {
                             let vpos = [peer.ext.veh_pos.x, peer.ext.veh_pos.y, peer.ext.veh_pos.z];
                             let mut out_v = [0u64; 2];
-                            if sv(desired_vmodel, &vpos, peer.ext.veh_rot.z, &mut out_v)
+                            if timed_call("vh_spawn_vehicle", || sv(desired_vmodel, &vpos, peer.ext.veh_rot.z, &mut out_v))
                                 && (out_v[0] != 0 || out_v[1] != 0)
                             {
                                 entry.veh = out_v;
@@ -2432,7 +2823,7 @@ pub(crate) mod vicehook {
                     let v_drift = v_cur.dist2(peer.ext.veh_pos).sqrt();
                     crate::diag_peer(peer.id, |d| d.veh_err_m.add(v_drift));
                     let mut snapped = false;
-                    if (peer.in_vehicle && v_drift > 2.4) || (!peer.in_vehicle && v_drift > 2.0) {
+                    if (peer.in_vehicle && v_drift > vehicle_snap_m(peer.ext.vel)) || (!peer.in_vehicle && v_drift > 2.0) {
                         if (api.native_exists)(natives::SET_ENTITY_COORDS_NO_OFFSET) {
                             snapped = true;
                             crate::diag_peer(peer.id, |d| d.veh_snaps += 1);
@@ -2465,7 +2856,8 @@ pub(crate) mod vicehook {
                             (api.native_push64)(pr_packed);
                             (api.native_push64)(yaw_bits);
                             (api.native_push64)(2);
-                            (api.native_push64)(1);
+                            // p5: false in every script call [0x05DFEEA1.cs:1715, not verified live]
+                            (api.native_push64)(0);
                             (api.native_call)();
                         }
                     }
@@ -2525,6 +2917,7 @@ pub(crate) mod vicehook {
                         }
                         teleport_ped(api, reused, peer.pos.x, peer.pos.y, peer.pos.z);
                         place_on_ground(api, reused);
+                        set_replica_lockdown(api, reused, true);
                         entry.pvp_applied = None;
                     }
                     if entry.ped == [0, 0]
@@ -2537,10 +2930,14 @@ pub(crate) mod vicehook {
                             let raw_pos = [peer.pos.x, peer.pos.y, peer.pos.z];
                             let mut out_ped = [0u64; 2];
                             let mut real_model = desired_model;
-                            let mut spawned_ok = sp(desired_model, &raw_pos, peer.heading, &mut out_ped);
+                            let mut spawned_ok = timed_call("vh_spawn_ped", || {
+                                sp(desired_model, &raw_pos, peer.heading, &mut out_ped)
+                            });
                             if !spawned_ok && desired_model != MODEL_LUCIA {
                                 real_model = MODEL_LUCIA;
-                                spawned_ok = sp(MODEL_LUCIA, &raw_pos, peer.heading, &mut out_ped);
+                                spawned_ok = timed_call("vh_spawn_ped", || {
+                                    sp(MODEL_LUCIA, &raw_pos, peer.heading, &mut out_ped)
+                                });
                             }
                             if spawned_ok && (out_ped[0] != 0 || out_ped[1] != 0) {
                                 entry.ped = out_ped;
@@ -2561,6 +2958,7 @@ pub(crate) mod vicehook {
                                     (api.native_push64)(1);
                                     (api.native_call)();
                                 }
+                                set_replica_lockdown(api, out_ped, true);
                                 place_on_ground(api, out_ped);
                             }
                         }
@@ -2633,21 +3031,12 @@ pub(crate) mod vicehook {
                         entry.equipped_weapon = peer_w;
                         if peer_w != 0 && peer_w != 0xA271_9263 {
                             if let Some(gw) = api.give_weapon {
-                                let _ = gw(&entry.ped, peer_w);
+                                let _ = timed_call("vh_give_weapon", || gw(&entry.ped, peer_w));
                             }
                         }
                         if (api.native_exists)(natives::SET_CURRENT_PED_WEAPON) {
                             let target_w = if peer_w == 0 { 0xA271_9263 } else { peer_w };
-                            (api.native_init)(natives::SET_CURRENT_PED_WEAPON);
-                            (api.native_push64)(entry.ped[0]);
-                            (api.native_push64)(entry.ped[1]);
-                            (api.native_push64)(target_w as u64);
-                            (api.native_push64)(1);
-                            (api.native_push64)(0);
-                            (api.native_push64)(0);
-                            (api.native_push64)(0);
-                            (api.native_push64)(0);
-                            (api.native_call)();
+                            set_current_weapon(api, entry.ped, target_w);
                         }
                     }
 
@@ -2783,7 +3172,8 @@ pub(crate) mod vicehook {
                                         (api.native_push64)(0);
                                         (api.native_push64)(1);
                                         (api.native_push64)(0);
-                                        (api.native_push64)(0.0f32.to_bits() as u64);
+                                        // heading -1.0 in scripts [0x4EA76DD6.cs:272, not verified live]
+                                        (api.native_push64)((-1.0f32).to_bits() as u64);
                                         (api.native_push64)(0);
                                         (api.native_call)();
                                     }
@@ -2801,8 +3191,8 @@ pub(crate) mod vicehook {
                                     }
                                 }
 
-                                // Tight obstacle/rock bypass: snap cleanly if > 2.8m behind so avatar never gets stuck behind rocks/curbs!
-                                if d_xy > 2.8 || dz > 2.8 {
+                                // Warp only when far off, or stuck behind something for a while.
+                                if entry.warp.should_warp(now, d_xy, dz) {
                                     crate::diag_peer(peer.id, |d| d.ped_snaps += 1);
                                     teleport_ped(api, entry.ped, peer.pos.x, peer.pos.y, peer.pos.z);
                                     place_on_ground(api, entry.ped);
@@ -2876,16 +3266,7 @@ pub(crate) mod vicehook {
                                             entry.was_melee = true;
                                             entry.last_task_ms = now;
                                             crate::diag_peer(peer.id, |d| d.tasks += 1);
-                                            (api.native_init)(natives::TASK_COMBAT_PED);
-                                            (api.native_push64)(entry.ped[0]);
-                                            (api.native_push64)(entry.ped[1]);
-                                            (api.native_push64)(target_ped[0]);
-                                            (api.native_push64)(target_ped[1]);
-                                            (api.native_push64)(0);
-                                            (api.native_push64)(16);
-                                            (api.native_push64)(0);
-                                            (api.native_push64)(0);
-                                            (api.native_call)();
+                                            task_combat(api, entry.ped, target_ped);
                                         }
                                     }
                                 } else if peer_aiming || peer_shooting {
@@ -2908,23 +3289,12 @@ pub(crate) mod vicehook {
                                     if entry.move_task.should_issue(now, 160, goal) {
                                         crate::diag_peer(peer.id, |d| d.tasks += 1);
                                         if (api.native_exists)(natives::TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD) {
-                                            let dst_xy = (peer.pos.x.to_bits() as u64) | ((peer.pos.y.to_bits() as u64) << 32);
-                                            let aim_xy = (aim_t.x.to_bits() as u64) | ((aim_t.y.to_bits() as u64) << 32);
-                                            (api.native_init)(natives::TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD);
-                                            (api.native_push64)(entry.ped[0]);
-                                            (api.native_push64)(entry.ped[1]);
-                                            (api.native_push64)(dst_xy);
-                                            (api.native_push64)(peer.pos.z.to_bits() as u64);
-                                            (api.native_push64)(aim_xy);
-                                            (api.native_push64)(aim_t.z.to_bits() as u64);
-                                            (api.native_push64)(spd.to_bits() as u64);
-                                            (api.native_push64)(0);
-                                            (api.native_push64)(0x3F00_0000);
-                                            (api.native_push64)(0x4080_0000);
-                                            (api.native_push64)(1);
-                                            (api.native_push64)(0);
-                                            (api.native_push64)(0);
-                                            (api.native_call)();
+                                            task_go_to_aiming(api, entry.ped, peer.pos, aim_t);
+                                            if (api.native_exists)(natives::SET_PED_DESIRED_MOVE_BLEND_RATIO) {
+                                                (api.native_init)(natives::SET_PED_DESIRED_MOVE_BLEND_RATIO);
+                                                push_all(api, &[entry.ped[0], entry.ped[1], f_bits(spd)]);
+                                                (api.native_call)();
+                                            }
                                         }
                                     }
                                     if peer_shooting
@@ -2956,8 +3326,9 @@ pub(crate) mod vicehook {
                                     // Natural RAGE walking / running / sprinting on ground mesh!
                                     entry.last_move_mode = peer.ext.move_mode.max(1);
                                     let rad = peer.heading.to_radians();
-                                    // The extra TASK_MOVE_M keeps the ped walking until the next reissue.
-                                    let lead = TASK_MOVE_M + if peer.ext.move_mode >= 2 { 0.85 } else { 0.35 };
+                                    // A destination well ahead keeps the walk cycle running between reissues.
+                                    // None when the peer stands: the ped only closes the gap.
+                                    let lead = goto_lead_m(peer.ext.move_mode);
                                     let tx = peer.pos.x - rad.sin() * lead;
                                     let ty = peer.pos.y + rad.cos() * lead;
                                     let mut spd = match peer.ext.move_mode {
@@ -2975,23 +3346,11 @@ pub(crate) mod vicehook {
                                         dest: Vec3 { x: tx, y: ty, z: peer.pos.z },
                                         aim: Vec3::default(),
                                     };
-                                    if entry.move_task.should_issue(now, 140, goal)
+                                    if entry.move_task.should_issue_moved(now, 300, GOTO_REISSUE_M, goal)
                                         && (api.native_exists)(natives::TASK_GO_TO_COORD_ANY_MEANS)
                                     {
                                         crate::diag_peer(peer.id, |d| d.tasks += 1);
-                                        let xy_p = (tx.to_bits() as u64) | ((ty.to_bits() as u64) << 32);
-                                        (api.native_init)(natives::TASK_GO_TO_COORD_ANY_MEANS);
-                                        (api.native_push64)(entry.ped[0]);
-                                        (api.native_push64)(entry.ped[1]);
-                                        (api.native_push64)(xy_p);
-                                        (api.native_push64)(peer.pos.z.to_bits() as u64);
-                                        (api.native_push64)(spd.to_bits() as u64);
-                                        (api.native_push64)(0);
-                                        (api.native_push64)(0);
-                                        (api.native_push64)(0);
-                                        (api.native_push64)(786_603);
-                                        (api.native_push64)(0.0f32.to_bits() as u64);
-                                        (api.native_call)();
+                                        task_go_to(api, entry.ped, Vec3 { x: tx, y: ty, z: peer.pos.z }, spd);
                                     }
                                     if now.saturating_sub(entry.last_task_ms) >= 140
                                         && (api.native_exists)(natives::SET_PED_DESIRED_MOVE_BLEND_RATIO)
@@ -3171,16 +3530,12 @@ pub(crate) mod vicehook {
         }
     }
 
+    /// The only health write: (entity, health, no killer, true, true), the shape 1383 of 1528 script
+    /// calls end with. [0x05DFEEA1.cs:1307 | build 1794606036 | not verified live]
     unsafe fn set_entity_health_handle(api: &Api, ent: [u64; 2], hp: i32) {
         if (api.native_exists)(natives::SET_ENTITY_HEALTH) {
             (api.native_init)(natives::SET_ENTITY_HEALTH);
-            (api.native_push64)(ent[0]);
-            (api.native_push64)(ent[1]);
-            (api.native_push64)((hp.max(0) as u32) as u64);
-            (api.native_push64)(0);
-            (api.native_push64)(0);
-            (api.native_push64)(0);
-            (api.native_push64)(0);
+            push_all(api, &[ent[0], ent[1], u64::from(hp.max(0) as u32), 0, 0, 1, 1]);
             (api.native_call)();
         }
     }
@@ -3252,6 +3607,10 @@ pub(crate) mod vicehook {
 
     unsafe fn drop_net_npc(api: &Api, recycled_npcs: &mut Vec<(u64, [u64; 2])>, npc: &TrackedNetNpc) {
         if npc.adopted_from_pool {
+            // An ambient ped goes back to the game able to react again.
+            if npc.ai_blocked == Some(true) && ped_exists(api, npc.ped) {
+                set_replica_lockdown(api, npc.ped, false);
+            }
             release_adopted(api, npc.ped);
         } else {
             release_entity(api, recycled_npcs, npc.model_hash, npc.ped, natives::DELETE_PED);
@@ -3395,7 +3754,7 @@ pub(crate) mod vicehook {
                 })
         });
         if let Some(wga) = api.world_get_all.filter(|_| scan_due || adoption_due) {
-            let n = wga(0, pool_buf.as_mut_ptr(), pool_buf.len() as i32);
+            let n = timed_call("vh_world_get_all", || wga(0, pool_buf.as_mut_ptr(), pool_buf.len() as i32));
             if n > 0 {
                 pool_count = (n as usize).min(pool_buf.len());
             }
@@ -3634,7 +3993,8 @@ pub(crate) mod vicehook {
                     if let Some(sp) = api.spawn_ped {
                         let raw_pos = [ent.pos.x, ent.pos.y, ent.pos.z];
                         let mut out_ped = [0u64; 2];
-                        let mut ok = primary != 0 && sp(primary, &raw_pos, ent.heading, &mut out_ped);
+                        let mut ok = primary != 0
+                            && timed_call("vh_spawn_ped", || sp(primary, &raw_pos, ent.heading, &mut out_ped));
                         if !ok {
                             real_model = fallback;
                             if let Some(rp) = take_pooled(api, recycled_npcs, fallback) {
@@ -3642,7 +4002,7 @@ pub(crate) mod vicehook {
                                 reused = true;
                                 ok = true;
                             } else {
-                                ok = sp(fallback, &raw_pos, ent.heading, &mut out_ped);
+                                ok = timed_call("vh_spawn_ped", || sp(fallback, &raw_pos, ent.heading, &mut out_ped));
                             }
                         }
                         if ok && (out_ped[0] != 0 || out_ped[1] != 0) {
@@ -3727,6 +4087,9 @@ pub(crate) mod vicehook {
             if i_am_owner {
                 // Owner keeps natural RAGE AI active and broadcasts authoritative 22Hz EntityUpdate!
                 if entry.ai_blocked != Some(false) {
+                    if entry.ai_blocked == Some(true) {
+                        set_replica_lockdown(api, entry.ped, false);
+                    }
                     entry.ai_blocked = Some(false);
                     if (api.native_exists)(natives::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS) {
                         (api.native_init)(natives::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS);
@@ -3818,6 +4181,7 @@ pub(crate) mod vicehook {
                 // Non-Owner Adopter: Lock random AI, detect OUR hits -> EntityDamage, and replicate owner state!
                 if entry.ai_blocked != Some(true) {
                     entry.ai_blocked = Some(true);
+                    set_replica_lockdown(api, entry.ped, true);
                     if (api.native_exists)(natives::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS) {
                         (api.native_init)(natives::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS);
                         (api.native_push64)(entry.ped[0]);
@@ -3896,21 +4260,12 @@ pub(crate) mod vicehook {
                         entry.equipped_weapon = ent.weapon_hash;
                         if ent.weapon_hash != 0 && ent.weapon_hash != 0xA271_9263 {
                             if let Some(gw) = api.give_weapon {
-                                let _ = gw(&entry.ped, ent.weapon_hash);
+                                let _ = timed_call("vh_give_weapon", || gw(&entry.ped, ent.weapon_hash));
                             }
                         }
                         if (api.native_exists)(natives::SET_CURRENT_PED_WEAPON) {
                             let tw = if ent.weapon_hash == 0 { 0xA271_9263 } else { ent.weapon_hash };
-                            (api.native_init)(natives::SET_CURRENT_PED_WEAPON);
-                            (api.native_push64)(entry.ped[0]);
-                            (api.native_push64)(entry.ped[1]);
-                            (api.native_push64)(tw as u64);
-                            (api.native_push64)(1);
-                            (api.native_push64)(0);
-                            (api.native_push64)(0);
-                            (api.native_push64)(0);
-                            (api.native_push64)(0);
-                            (api.native_call)();
+                            set_current_weapon(api, entry.ped, tw);
                         }
                     }
 
@@ -3982,16 +4337,7 @@ pub(crate) mod vicehook {
                                 entry.move_task.reset();
                                 entry.last_task_ms = now;
                                 let tp = target_ped.unwrap();
-                                (api.native_init)(natives::TASK_COMBAT_PED);
-                                (api.native_push64)(entry.ped[0]);
-                                (api.native_push64)(entry.ped[1]);
-                                (api.native_push64)(tp[0]);
-                                (api.native_push64)(tp[1]);
-                                (api.native_push64)(0);
-                                (api.native_push64)(16);
-                                (api.native_push64)(0);
-                                (api.native_push64)(0);
-                                (api.native_call)();
+                                task_combat(api, entry.ped, tp);
                             }
                         } else if is_shoot
                             && now.saturating_sub(entry.last_bullet_ms) >= 160
@@ -4048,19 +4394,7 @@ pub(crate) mod vicehook {
                             if entry.move_task.should_issue(now, 160, goal)
                                 && (api.native_exists)(natives::TASK_GO_TO_COORD_ANY_MEANS)
                             {
-                                let xy_p = (tx.to_bits() as u64) | ((ty.to_bits() as u64) << 32);
-                                (api.native_init)(natives::TASK_GO_TO_COORD_ANY_MEANS);
-                                (api.native_push64)(entry.ped[0]);
-                                (api.native_push64)(entry.ped[1]);
-                                (api.native_push64)(xy_p);
-                                (api.native_push64)(ent.pos.z.to_bits() as u64);
-                                (api.native_push64)(spd.to_bits() as u64);
-                                (api.native_push64)(0);
-                                (api.native_push64)(0);
-                                (api.native_push64)(0);
-                                (api.native_push64)(786_603);
-                                (api.native_push64)(0.0f32.to_bits() as u64);
-                                (api.native_call)();
+                                task_go_to(api, entry.ped, Vec3 { x: tx, y: ty, z: ent.pos.z }, spd);
                             }
                         } else {
                             entry.move_task.reset();
@@ -4151,6 +4485,9 @@ pub(crate) mod vicehook {
         crate::set_pvp_enabled(false);
         lua_story_protect_saves(false);
         clear_script_blips();
+        if let Ok(mut q) = DEFERRED.lock() {
+            q.clear();
+        }
     }
 
     /// Locomotion flags, seat and vehicle condition.
@@ -4681,8 +5018,11 @@ pub(crate) mod vicehook {
         let mut seen_epoch = SESSION_EPOCH.load(Ordering::Acquire);
         let mut shot_latch = ShotLatch::default();
         let mut diag_due = Cadence::default();
+        let mut clothes = crate::clothing::ClothingSync::default();
+        crate::watch::start(log_line);
 
         loop {
+            crate::watch::beat();
             let Some(api) = API.get() else {
                 thread::sleep(Duration::from_millis(50));
                 continue;
@@ -4692,27 +5032,29 @@ pub(crate) mod vicehook {
             if epoch != seen_epoch {
                 seen_epoch = epoch;
                 unsafe {
-                    release_session(
-                        api,
-                        &mut peer_avatars,
-                        &mut net_npcs,
-                        &mut pending_local_npcs,
-                        &mut recycled_peds,
-                        &mut recycled_vehs,
-                        &mut recycled_npc_peds,
-                    );
+                    timed("session_release", || {
+                        release_session(
+                            api,
+                            &mut peer_avatars,
+                            &mut net_npcs,
+                            &mut pending_local_npcs,
+                            &mut recycled_peds,
+                            &mut recycled_vehs,
+                            &mut recycled_npc_peds,
+                        )
+                    });
                 }
-                lua_vm.reload_scripts(&[]);
+                timed("script_reload", || lua_vm.reload_scripts(&[]));
             }
 
             let frame_start = Instant::now();
             // Before the Lua tick, so scripts and replicas see the same peer positions.
-            let peers = crate::sample_remote_peers();
+            let peers = timed("peer_sample", crate::sample_remote_peers);
 
             // 1. Hot-load or reload Client Lua 5.4 bundle received from server
             let pending_scripts = PENDING_CLIENT_SCRIPTS.lock().ok().and_then(|mut g| g.take());
             if let Some(scripts) = pending_scripts {
-                lua_vm.reload_scripts(&scripts);
+                timed("script_reload", || lua_vm.reload_scripts(&scripts));
                 // The server sends the bundle on join and on reload, when its outfit store is empty.
                 queue_outbound_lua_event(crate::outfit::SYNC_EVENT.into(), String::new());
                 crate::send_local_outfit();
@@ -4723,19 +5065,21 @@ pub(crate) mod vicehook {
                 .lock()
                 .map(|mut q| q.drain(..).collect())
                 .unwrap_or_default();
-            for (ev, pl) in inbound_events {
-                if ev == crate::outfit::EVENT {
-                    crate::store_peer_outfit(&pl);
-                } else {
-                    lua_vm.dispatch_net_event(&ev, &pl);
+            timed("net_events", || {
+                for (ev, pl) in inbound_events {
+                    if ev == crate::outfit::EVENT {
+                        crate::store_peer_outfit(&pl);
+                    } else {
+                        lua_vm.dispatch_net_event(&ev, &pl);
+                    }
                 }
-            }
+            });
 
             unsafe {
                 // Per-frame Downed enforcement: keep screen unfaded & lock player movement/combat while leaving camera & F8 free
                 let is_downed = DOWNED_ACTIVE.load(Ordering::Relaxed);
                 let is_char_freeze = CHAR_SELECT_FREEZE.load(Ordering::Relaxed);
-                if is_downed || is_char_freeze {
+                timed("downed_enforce", || if is_downed || is_char_freeze {
                     if (api.native_exists)(natives::REVOKE_SCREEN_FADE_OUT) {
                         (api.native_init)(natives::REVOKE_SCREEN_FADE_OUT);
                         (api.native_push64)(0);
@@ -4771,17 +5115,20 @@ pub(crate) mod vicehook {
                             block_key(vk);
                         }
                     }
-                }
+                });
 
                 // IS_PED_SHOOTING is a one-frame edge: latch it for several packets.
-                let my_ped = current_ped(api);
-                let shooting_now = my_ped
-                    .is_some_and(|c| call_ped_bool_handle(api, c, natives::IS_PED_SHOOTING));
+                let (my_ped, shooting_now) = timed("ped_query", || {
+                    let ped = current_ped(api);
+                    (ped, ped.is_some_and(|c| call_ped_bool_handle(api, c, natives::IS_PED_SHOOTING)))
+                });
                 let shot_held = shot_latch.update(now_ms(), shooting_now);
 
                 // 3. Per-frame ped/vehicle telemetry (tiered), then queued actions
                 let now = now_ms();
-                let frame = sample_local_state(api, my_ped, is_downed, shot_held, now, &mut sampler, &peer_avatars);
+                let frame = timed("local_sample", || {
+                    sample_local_state(api, my_ped, is_downed, shot_held, now, &mut sampler, &peer_avatars)
+                });
                 let (valid_ped, ped_pair, cur_pos) = (frame.ped.is_some(), frame.ped.unwrap_or([0, 0]), frame.pos);
 
                 // Drain direct ServerMsg::ExecAction requests (from txAdmin web panel / Launcher)
@@ -4790,102 +5137,131 @@ pub(crate) mod vicehook {
                 } else {
                     Vec::new()
                 };
-                for act in actions {
-                    match act.kind.as_str() {
-                        "give_weapon" if valid_ped => {
-                            if let Some(gw) = api.give_weapon {
-                                let ok = gw(&ped_pair, act.hash as u32);
-                                log_line(&format!("giveWeapon {} (0x{:x}) -> {}", act.label, act.hash, ok));
-                                notify(api, &format!("RFO: Weapon {}", act.label));
-                            }
-                        }
-                        "give_safe_loadout" | "give_all_weapons" if valid_ped => {
-                            if let Some(gw) = api.give_weapon {
-                                for &(_, whash) in SAFE_LOADOUT {
-                                    let _ = gw(&ped_pair, whash);
+                timed("actions", || {
+                    for act in actions {
+                        match act.kind.as_str() {
+                            "give_weapon" if valid_ped => {
+                                if let Some(gw) = api.give_weapon {
+                                    let ok = timed_call("vh_give_weapon", || gw(&ped_pair, act.hash as u32));
+                                    log_line(&format!("giveWeapon {} (0x{:x}) -> {}", act.label, act.hash, ok));
+                                    notify(api, &format!("RFO: Weapon {}", act.label));
                                 }
-                                notify(api, "RFO: Tactical Loadout Added (4 Safe Weapons)");
                             }
+                            "give_safe_loadout" | "give_all_weapons" if valid_ped => {
+                                if let Some(gw) = api.give_weapon {
+                                    for &(_, whash) in SAFE_LOADOUT {
+                                        let _ = timed_call("vh_give_weapon", || gw(&ped_pair, whash));
+                                    }
+                                    notify(api, "RFO: Tactical Loadout Added (4 Safe Weapons)");
+                                }
+                            }
+                            "heal_full" if valid_ped => {
+                                heal_ped(api, ped_pair);
+                                notify(api, "RFO: Full Health Restored");
+                            }
+                            "heal_fix" if valid_ped => {
+                                DOWNED_ACTIVE.store(false, Ordering::Release);
+                                unstuck_and_revive(api, ped_pair, cur_pos.x, cur_pos.y, cur_pos.z + 0.6);
+                                notify(api, "RFO: Character Fixed & Healed");
+                            }
+                            "safe_respawn" | "respawn_here" if valid_ped => {
+                                DOWNED_ACTIVE.store(false, Ordering::Release);
+                                let (rx, ry, rz) = if act.kind == "safe_respawn" {
+                                    DEFAULT_SAFE_SPAWN
+                                } else {
+                                    (cur_pos.x, cur_pos.y, cur_pos.z + 1.0)
+                                };
+                                unstuck_and_revive(api, ped_pair, rx, ry, rz);
+                                notify(api, &format!("RFO: {}", act.label));
+                            }
+                            "spawn_vehicle" if valid_ped => {
+                                let ok = spawn_vehicle_now(act.hash, true);
+                                log_line(&format!("spawnVehicle {} (0x{:x}) -> {}", act.label, act.hash, ok));
+                                notify(api, &format!("RFO: Spawned {}", act.label));
+                            }
+                            "notify" => {
+                                notify(api, &act.label);
+                            }
+                            _ => {}
                         }
-                        "heal_full" if valid_ped => {
-                            heal_ped(api, ped_pair);
-                            notify(api, "RFO: Full Health Restored");
-                        }
-                        "heal_fix" if valid_ped => {
-                            DOWNED_ACTIVE.store(false, Ordering::Release);
-                            unstuck_and_revive(api, ped_pair, cur_pos.x, cur_pos.y, cur_pos.z + 0.6);
-                            notify(api, "RFO: Character Fixed & Healed");
-                        }
-                        "safe_respawn" | "respawn_here" if valid_ped => {
-                            DOWNED_ACTIVE.store(false, Ordering::Release);
-                            let (rx, ry, rz) = if act.kind == "safe_respawn" {
-                                DEFAULT_SAFE_SPAWN
-                            } else {
-                                (cur_pos.x, cur_pos.y, cur_pos.z + 1.0)
-                            };
-                            unstuck_and_revive(api, ped_pair, rx, ry, rz);
-                            notify(api, &format!("RFO: {}", act.label));
-                        }
-                        "spawn_vehicle" if valid_ped => {
-                            let ok = lua_spawn_vehicle(act.hash, true);
-                            log_line(&format!("spawnVehicle {} (0x{:x}) -> {}", act.label, act.hash, ok));
-                            notify(api, &format!("RFO: Spawned {}", act.label));
-                        }
-                        "notify" => {
-                            notify(api, &act.label);
-                        }
-                        _ => {}
                     }
-                }
+                });
 
                 // 4. Smooth 60 FPS 3D Remote Friend Avatars, Vehicles, Actions, PvP & Floating Nametags
                 let cur_st = crate::current_live_state();
                 let my_ped_now = ped_pair;
                 let my_car = frame.car.unwrap_or(sampler.last_driven_veh);
-                sync_and_draw_remote_peers(
-                    api,
-                    &mut peer_avatars,
-                    &net_npcs,
-                    &mut recycled_peds,
-                    &mut recycled_vehs,
-                    my_ped_now,
-                    &cur_st,
-                    my_car,
-                    &peers,
-                );
+                timed("remote_peers", || {
+                    sync_and_draw_remote_peers(
+                        api,
+                        &mut peer_avatars,
+                        &net_npcs,
+                        &mut recycled_peds,
+                        &mut recycled_vehs,
+                        my_ped_now,
+                        &cur_st,
+                        my_car,
+                        &peers,
+                    )
+                });
 
-                apply_peer_outfits(api, &mut peer_avatars);
+                timed("peer_outfits", || apply_peer_outfits(api, &mut peer_avatars));
+
+                if crate::SYNC_CLOTHING.load(Ordering::Relaxed) && crate::is_net_connected() {
+                    let replicas: Vec<crate::clothing::Replica> = peer_avatars
+                        .iter()
+                        .map(|(id, a)| crate::clothing::Replica { id: *id, ped: a.ped, model: a.ped_real_model })
+                        .filter(|r| r.ped != [0, 0] && ped_exists(api, r.ped))
+                        .collect();
+                    if let Some(base) = api.get_game_base {
+                        let dress = |ped: [u64; 2], remove: &[u32], add: &[crate::outfit::Item]| {
+                            dress_ped_native(api, ped, remove, add)
+                        };
+                        timed("clothing", || {
+                            clothes.tick(now_ms(), base(), my_ped_now, lua_get_player_model, &replicas, &dress)
+                        });
+                    }
+                }
 
                 if crate::SUPPRESS_AMBIENT.load(Ordering::Relaxed) && crate::is_net_connected() {
-                    suppress_ambient(api);
+                    timed("ambient_suppress", || suppress_ambient(api));
                 }
 
                 // 4b. FiveM-style Authoritative NPC Entity Ownership, Adoption & Shared Damage Sync!
-                sync_network_entities(
-                    api,
-                    &mut net_npcs,
-                    &mut recycled_npc_peds,
-                    &mut pending_local_npcs,
-                    &mut next_local_entity_tag,
-                    &mut last_npc_pool_scan_ms,
-                    &peer_avatars,
-                    &recycled_peds,
-                    my_ped_now,
-                    &cur_st,
-                    &peers,
-                );
+                timed("npc_sync", || {
+                    sync_network_entities(
+                        api,
+                        &mut net_npcs,
+                        &mut recycled_npc_peds,
+                        &mut pending_local_npcs,
+                        &mut next_local_entity_tag,
+                        &mut last_npc_pool_scan_ms,
+                        &peer_avatars,
+                        &recycled_peds,
+                        my_ped_now,
+                        &cur_st,
+                        &peers,
+                    )
+                });
 
                 // 5. Execute Client Lua 5.4 on_tick hooks EVERY frame (flicker-free UI + F8 Menu!)
-                lua_vm.tick();
+                timed("client_lua_tick", || lua_vm.tick());
+                // Outside the VM: what the scripts asked for may wait.
+                timed("deferred", || run_deferred(api));
+                crate::watch::beat();
 
                 if let Ok(mut d) = crate::DIAG.lock() {
                     d.frame(frame_start.elapsed().as_secs_f32() * 1000.0);
                 }
                 if diag_due.due(now_ms(), crate::DIAG_PERIOD_MS) {
-                    crate::write_diag(&peers);
+                    timed("diag_write", || crate::write_diag(&peers));
                 }
 
-                (api.script_wait)(0);
+                {
+                    // The watchdog reports this one when the game stops running scripts.
+                    let _at = crate::watch::mark("script_wait");
+                    (api.script_wait)(0);
+                }
             }
         }
     }
@@ -5031,6 +5407,7 @@ struct PeerInterpTrack {
 
 /// Orders and applies snapshots from both transports.
 struct SnapshotSync {
+    delay: AdaptiveDelay,
     assembler: SnapshotAssembler,
     tracks: HashMap<Uuid, PeerInterpTrack>,
     predicted_pos: Vec3,
@@ -5041,6 +5418,7 @@ struct SnapshotSync {
 impl SnapshotSync {
     fn apply(&mut self, ready: Vec<(Snapshot, bool)>, my_id: Uuid, last_ack: &AtomicU32) {
         for (snap, complete) in ready {
+            self.delay.observe(now_ms(), snap.server_time_ms);
             last_ack.store(snap.tick, Ordering::Relaxed);
             handle_snapshot(&snap, complete, my_id, self.via_udp, &mut self.tracks, &mut self.predicted_pos);
         }
@@ -5102,6 +5480,9 @@ impl Drop for SessionGuard {
         if let Ok(mut g) = PEER_OUTFITS.lock() {
             g.clear();
         }
+        if let Ok(mut g) = PEER_CLOTHES.lock() {
+            g.clear();
+        }
         if let Ok(mut d) = DIAG.lock() {
             d.clear();
         }
@@ -5152,6 +5533,7 @@ fn connect_and_run(cfg: RfoConfig) {
     let last_ack_tick = Arc::new(AtomicU32::new(0));
     let udp_alive_ms = Arc::new(AtomicU64::new(0));
     let snaps = Arc::new(Mutex::new(SnapshotSync {
+        delay: AdaptiveDelay::default(),
         assembler: SnapshotAssembler::default(),
         tracks: HashMap::new(),
         predicted_pos: Vec3::default(),
@@ -5630,6 +6012,9 @@ fn connect_and_run(cfg: RfoConfig) {
                     if let Ok(mut l) = PEER_OUTFITS.lock() {
                         l.retain(|(p, _)| *p != id);
                     }
+                    if let Ok(mut l) = PEER_CLOTHES.lock() {
+                        l.retain(|(p, _)| *p != id);
+                    }
                     if let Ok(mut sync) = snaps.lock() {
                         sync.tracks.remove(&id);
                     }
@@ -5827,6 +6212,7 @@ unsafe extern "system" fn bridge_thread(_param: *mut core::ffi::c_void) -> u32 {
     log_line("=== RFO bridge v2 (Server/Client Lua 5.4 Resources) loaded ===");
     let cfg = load_config();
     SUPPRESS_AMBIENT.store(cfg.suppress_ambient, Ordering::Release);
+    SYNC_CLOTHING.store(cfg.sync_clothing, Ordering::Release);
     start_local_ipc();
 
     for _ in 0..40 {

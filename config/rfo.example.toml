@@ -15,6 +15,8 @@ player_name = 'Player'
 auto_inject_bridge = true
 # Remove ambient traffic and pedestrians while connected to a server.
 suppress_ambient = true
+# Sync worn items (game build 1794606036 only). false = never call into the game directly.
+sync_clothing = true
 
 extra_dlls = [
   'D:\63ahg-rflop\Game\oden_modmenu.dll',

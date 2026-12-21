@@ -23,11 +23,96 @@ impl ClockSync {
         self.samples.iter().min_by_key(|s| s.0).map_or(0, |s| s.1)
     }
 
-    /// Interpolation target in the server's time domain.
-    pub fn render_time(&self, local_ms: u64, rtt_ms: u64) -> u64 {
-        (local_ms as i64 + self.offset_ms() - (INTERP_DELAY_MS + rtt_ms / 2) as i64).max(0) as u64
+    /// Interpolation target in the server's time domain, `delay_ms` behind the newest expected state.
+    pub fn render_time(&self, local_ms: u64, rtt_ms: u64, delay_ms: u64) -> u64 {
+        (local_ms as i64 + self.offset_ms() - (delay_ms + rtt_ms / 2) as i64).max(0) as u64
     }
 }
+
+const DELAY_MAX_MS: f32 = 160.0;
+
+/// Interpolation delay that follows the measured arrival jitter of snapshots: it rises quickly,
+/// falls slowly, and the applied value moves at most 1 ms per frame so replicas do not jump in time.
+pub struct AdaptiveDelay {
+    last: Option<(u64, u64)>,
+    jitter: f32,
+    applied: f32,
+}
+
+impl Default for AdaptiveDelay {
+    fn default() -> Self {
+        Self { last: None, jitter: 0.0, applied: INTERP_DELAY_MS as f32 }
+    }
+}
+
+impl AdaptiveDelay {
+    pub fn observe(&mut self, local_ms: u64, server_ms: u64) {
+        if let Some((l, s)) = self.last {
+            if server_ms <= s {
+                return;
+            }
+            let arrived = local_ms.saturating_sub(l);
+            let sent = server_ms - s;
+            // A pause of a second is a stall or a reload, not jitter.
+            if arrived < 1000 && sent < 1000 {
+                let dev = (arrived as f32 - sent as f32).abs();
+                let gain = if dev > self.jitter { 0.2 } else { 0.01 };
+                self.jitter += (dev - self.jitter) * gain;
+            }
+        }
+        self.last = Some((local_ms, server_ms));
+    }
+
+    /// Call once per frame.
+    pub fn step(&mut self) -> u64 {
+        let target = (INTERP_DELAY_MS as f32 + 2.5 * self.jitter).min(DELAY_MAX_MS);
+        self.applied += (target - self.applied).clamp(-0.25, 1.0);
+        self.applied as u64
+    }
+}
+
+const WARP_FAR_M: f32 = 7.0;
+const WARP_NEAR_M: f32 = 2.8;
+const WARP_HEIGHT_M: f32 = 3.5;
+const WARP_STUCK_MS: u64 = 1500;
+
+/// A replica is moved only when it is far off, or has stayed behind long enough to be stuck.
+#[derive(Default)]
+pub struct WarpGate {
+    behind_since: Option<u64>,
+}
+
+impl WarpGate {
+    pub fn should_warp(&mut self, now: u64, flat_m: f32, height_m: f32) -> bool {
+        if flat_m > WARP_FAR_M || height_m > WARP_HEIGHT_M {
+            self.behind_since = None;
+            return true;
+        }
+        if flat_m <= WARP_NEAR_M {
+            self.behind_since = None;
+            return false;
+        }
+        let since = *self.behind_since.get_or_insert(now);
+        let stuck = now.saturating_sub(since) >= WARP_STUCK_MS;
+        if stuck {
+            self.behind_since = None;
+        }
+        stuck
+    }
+}
+
+/// How far ahead of the peer the walk destination is placed, by move mode (0 = standing still).
+pub fn goto_lead_m(move_mode: u8) -> f32 {
+    match move_mode {
+        0 => 0.0,
+        1 => 2.0,
+        2 => 3.5,
+        _ => 5.0,
+    }
+}
+
+/// How far that destination must move before the walk task is issued again.
+pub const GOTO_REISSUE_M: f32 = 1.5;
 
 const UDP_GRACE_MS: u64 = 2200;
 const UDP_FIRST_PING_MS: u64 = 5000;
@@ -380,13 +465,18 @@ pub struct TaskThrottle {
 impl TaskThrottle {
     /// `min_gap_ms` bounds the rate when the goal changes every frame.
     pub fn should_issue(&mut self, now: u64, min_gap_ms: u64, goal: TaskGoal) -> bool {
+        self.should_issue_moved(now, min_gap_ms, TASK_MOVE_M, goal)
+    }
+
+    /// Same, with an own distance the destination has to move.
+    pub fn should_issue_moved(&mut self, now: u64, min_gap_ms: u64, move_m: f32, goal: TaskGoal) -> bool {
         let issue = match self.last {
             None => true,
             Some((prev, at)) => {
                 let age = now.saturating_sub(at);
                 let changed = prev.aiming != goal.aiming
                     || prev.speed != goal.speed
-                    || prev.dest.dist2(goal.dest) > TASK_MOVE_M * TASK_MOVE_M
+                    || prev.dest.dist2(goal.dest) > move_m * move_m
                     || (goal.aiming && prev.aim.dist2(goal.aim) > TASK_MOVE_M * TASK_MOVE_M);
                 age >= TASK_REFRESH_MS || (changed && age >= min_gap_ms)
             }
@@ -443,11 +533,19 @@ impl VelocityEstimator {
 /// `snapped` means the car was just moved onto the target, so `cur` is no longer where it is.
 pub fn vehicle_drive_velocity(cur: Vec3, target: Vec3, vel: Vec3, snapped: bool) -> Vec3 {
     let cur = if snapped { target } else { cur };
+    // Gains and a cap on the correction: a hard spring makes the replica twitch with every late packet.
+    let push = |err: f32, gain: f32| (err * gain).clamp(-8.0, 8.0);
     Vec3 {
-        x: vel.x + (target.x - cur.x) * 5.0,
-        y: vel.y + (target.y - cur.y) * 5.0,
-        z: vel.z + (target.z - cur.z) * 3.5,
+        x: vel.x + push(target.x - cur.x, 2.5),
+        y: vel.y + push(target.y - cur.y, 2.5),
+        z: vel.z + push(target.z - cur.z, 2.0),
     }
+}
+
+/// Gap at which a driven replica car is moved outright; grows with speed because latency does.
+pub fn vehicle_snap_m(vel: Vec3) -> f32 {
+    let speed = (vel.x * vel.x + vel.y * vel.y + vel.z * vel.z).sqrt();
+    (5.0 + speed * 0.15).min(14.0)
 }
 
 fn lerp_angle_deg(a: f32, b: f32, t: f32) -> f32 {
@@ -567,6 +665,12 @@ impl InterpBuffer {
     }
 }
 
+/// The mission graph only moves when the on-screen objective does; the gap stops a flickering
+/// objective from rescanning back to back.
+pub fn flow_rescan_due(seen_objective: &str, objective: &str, since_scan_ms: u64) -> bool {
+    seen_objective != objective && since_scan_ms >= 10_000
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -599,7 +703,7 @@ mod tests {
         c.add(400, 1_000_000, 5_000);
         c.add(40, 1_000_100, 5_100);
         assert_eq!(c.offset_ms(), 995_020);
-        assert_eq!(c.render_time(6_000, 40), 6_000 + 995_020 - INTERP_DELAY_MS - 20);
+        assert_eq!(c.render_time(6_000, 40, INTERP_DELAY_MS), 6_000 + 995_020 - INTERP_DELAY_MS - 20);
         let mut behind = ClockSync::default();
         behind.add(0, 1_000, 9_000);
         assert_eq!(behind.offset_ms(), -8_000);
@@ -831,7 +935,49 @@ mod tests {
     fn snapped_car_gets_no_correction_for_the_gap_it_no_longer_has() {
         let vel = Vec3 { x: 30.0, y: 0.0, z: 0.0 };
         assert_eq!(vehicle_drive_velocity(at(0.0), at(3.0), vel, true), vel);
-        assert_eq!(vehicle_drive_velocity(at(2.0), at(3.0), vel, false).x, 35.0);
+        assert_eq!(vehicle_drive_velocity(at(2.0), at(3.0), vel, false).x, 32.5);
+        assert_eq!(vehicle_drive_velocity(at(0.0), at(100.0), vel, false).x, 38.0, "capped");
+        assert_eq!(vehicle_snap_m(Vec3::default()), 5.0);
+        assert_eq!(vehicle_snap_m(at(30.0)), 9.5);
+        assert_eq!(vehicle_snap_m(at(500.0)), 14.0);
+    }
+
+    #[test]
+    fn delay_follows_jitter_and_recovers() {
+        let mut d = AdaptiveDelay::default();
+        for i in 0..200u64 {
+            d.observe(i * 16, i * 16);
+            assert_eq!(d.step(), INTERP_DELAY_MS, "steady arrivals keep the base delay");
+        }
+        let mut last = INTERP_DELAY_MS;
+        for i in 200..600u64 {
+            d.observe(i * 16 + if i % 2 == 0 { 30 } else { 0 }, i * 16);
+            let now = d.step();
+            assert!(now <= last + 2, "moves gradually");
+            last = now;
+        }
+        assert!(last > INTERP_DELAY_MS + 30 && last <= 160, "{last}");
+        for i in 600..3000u64 {
+            d.observe(i * 16, i * 16);
+            last = d.step();
+        }
+        assert!(last <= INTERP_DELAY_MS + 2, "{last}");
+    }
+
+    #[test]
+    fn warp_only_when_far_or_stuck() {
+        let mut w = WarpGate::default();
+        assert!(!w.should_warp(0, 1.0, 0.0));
+        assert!(!w.should_warp(100, 4.0, 0.0));
+        assert!(!w.should_warp(1_500, 4.0, 0.0));
+        assert!(w.should_warp(1_600, 4.0, 0.0));
+        assert!(!w.should_warp(1_700, 4.0, 0.0), "starts over");
+        assert!(!w.should_warp(1_800, 1.0, 0.0));
+        assert!(!w.should_warp(3_300, 4.0, 0.0), "catching up clears the timer");
+        assert!(w.should_warp(3_301, 8.0, 0.0));
+        assert!(w.should_warp(3_302, 0.0, 4.0));
+        assert_eq!(goto_lead_m(0), 0.0);
+        assert!(goto_lead_m(1) > GOTO_REISSUE_M && goto_lead_m(3) > goto_lead_m(2));
     }
 
     #[test]
@@ -840,5 +986,17 @@ mod tests {
         println!("rms error: 60 fps sender {at60:.3} m, 30 fps sender {at30:.3} m");
         assert!(at60 < 0.14, "{at60}");
         assert!(at30 < 0.11, "{at30}");
+    }
+}
+
+#[cfg(test)]
+mod flow_tests {
+    use super::flow_rescan_due;
+
+    #[test]
+    fn rescans_only_on_a_new_objective_after_the_gap() {
+        assert!(!flow_rescan_due("", "", 600_000));
+        assert!(!flow_rescan_due("a", "b", 9_999));
+        assert!(flow_rescan_due("a", "b", 10_000));
     }
 }
