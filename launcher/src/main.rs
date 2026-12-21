@@ -107,8 +107,14 @@ impl RfoApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let config_path = default_config_path();
         let mut ui = UiState::default();
+        // A launcher unpacked into a fresh folder has no rfo.toml of its own: adopt the
+        // installed VODKA one so its name, token and server address are not overwritten.
+        let installed = find_vodka_mods_dir().map(|mods| mods.join("rfo.toml"));
         if let Ok(cfg) = load_config(&config_path) {
             ui.config = cfg;
+        } else if let Some(cfg) = installed.as_deref().and_then(|p| load_config(p).ok()) {
+            ui.config = cfg;
+            let _ = save_config(&config_path, &ui.config);
         }
         if let Some(official) = ui.servers.first_mut() {
             official.addr = ui.config.server_addr.clone();
