@@ -439,6 +439,17 @@ impl VelocityEstimator {
     }
 }
 
+/// Velocity for a remote car replica: the sender's velocity plus a spring towards the target.
+/// `snapped` means the car was just moved onto the target, so `cur` is no longer where it is.
+pub fn vehicle_drive_velocity(cur: Vec3, target: Vec3, vel: Vec3, snapped: bool) -> Vec3 {
+    let cur = if snapped { target } else { cur };
+    Vec3 {
+        x: vel.x + (target.x - cur.x) * 5.0,
+        y: vel.y + (target.y - cur.y) * 5.0,
+        z: vel.z + (target.z - cur.z) * 3.5,
+    }
+}
+
 fn lerp_angle_deg(a: f32, b: f32, t: f32) -> f32 {
     let mut diff = (b - a) % 360.0;
     if diff > 180.0 {
@@ -460,6 +471,18 @@ pub struct SnapshotSample {
     pub ext: PeerExtState,
 }
 
+const REPEAT_MAX_MS: u64 = 100;
+const REPEAT_MIN_SPEED: f32 = 1.0;
+
+fn repeats(prev: &SnapshotSample, next: &SnapshotSample) -> bool {
+    let v = next.ext.vel;
+    v.x * v.x + v.y * v.y + v.z * v.z > REPEAT_MIN_SPEED * REPEAT_MIN_SPEED
+        && next.server_time_ms.saturating_sub(prev.server_time_ms) <= REPEAT_MAX_MS
+        && next.in_vehicle == prev.in_vehicle
+        && next.pos == prev.pos
+        && next.ext.veh_pos == prev.ext.veh_pos
+}
+
 pub struct InterpBuffer {
     samples: VecDeque<SnapshotSample>,
 }
@@ -470,9 +493,19 @@ impl InterpBuffer {
             samples: VecDeque::with_capacity(128),
         }
     }
-    pub fn push(&mut self, s: SnapshotSample) {
-        if self.samples.back().map(|b| b.tick >= s.tick).unwrap_or(false) {
-            return;
+    pub fn push(&mut self, mut s: SnapshotSample) {
+        if let Some(back) = self.samples.back_mut() {
+            if back.tick >= s.tick {
+                return;
+            }
+            // The server ticks faster than a sender's game produces positions, so a moving player
+            // is often repeated. Keep the time the position was first seen: stamping the repeat as
+            // new would replay it as a stop followed by a jump.
+            if repeats(back, &s) {
+                s.server_time_ms = back.server_time_ms;
+                *back = s;
+                return;
+            }
         }
         self.samples.push_back(s);
         while self.samples.len() > 64 {
@@ -739,5 +772,73 @@ mod tests {
         assert!((x(1012) - 1.2).abs() < 0.001);
         assert!((x(1026) - 2.6).abs() < 0.001);
         assert!((x(5000) - 12.6).abs() < 0.001, "extrapolation stops at 110 ms");
+    }
+
+    /// 60 Hz send and server tick with jitter; returns the RMS (m) of the on-screen error around its
+    /// mean lag, for a target moving at 20 m/s whose game produces a new position every `game_ms`.
+    fn simulated_error(game_ms: f64) -> f32 {
+        const V: f64 = 20.0;
+        let mut rng = 12345u64;
+        let mut jitter = |amp: f64| {
+            rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            ((rng >> 33) as f64 / (1u64 << 31) as f64 - 0.5) * 2.0 * amp
+        };
+        // (arrival at server, x)
+        let mut uplink = Vec::new();
+        let mut t = 0.0;
+        while t < 6000.0 {
+            let x = V * (t / game_ms).floor() * game_ms / 1000.0;
+            uplink.push((t + 20.0 + jitter(3.0), x));
+            t += 17.0 + jitter(2.0);
+        }
+        // (arrival at client, tick, server time, x)
+        let mut downlink = Vec::new();
+        for tick in 1..340u32 {
+            let st = 40.0 + f64::from(tick) * 1000.0 / 60.0;
+            if let Some(&(_, x)) = uplink.iter().rev().find(|u| u.0 <= st) {
+                downlink.push((st + 20.0 + jitter(3.0), tick, st.floor() as u64, x));
+            }
+        }
+        let mut buf = InterpBuffer::new();
+        let mut next = 0;
+        let mut errors = Vec::new();
+        let mut now = 500.0;
+        while now < 5000.0 {
+            while next < downlink.len() && downlink[next].0 <= now {
+                let (_, tick, server_time_ms, x) = downlink[next];
+                next += 1;
+                let ext = PeerExtState { vel: at(V as f32), ..Default::default() };
+                buf.push(SnapshotSample {
+                    server_time_ms,
+                    tick,
+                    pos: at(x as f32),
+                    heading: 0.0,
+                    health: 100.0,
+                    in_vehicle: false,
+                    ext,
+                });
+            }
+            let render = (now - 20.0 - INTERP_DELAY_MS as f64) as u64;
+            let x = buf.sample(render).map_or(0.0, |s| s.pos.x);
+            errors.push((V * render as f64 / 1000.0) as f32 - x);
+            now += 1000.0 / 60.0;
+        }
+        let mean = errors.iter().sum::<f32>() / errors.len() as f32;
+        (errors.iter().map(|e| (e - mean).powi(2)).sum::<f32>() / errors.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn snapped_car_gets_no_correction_for_the_gap_it_no_longer_has() {
+        let vel = Vec3 { x: 30.0, y: 0.0, z: 0.0 };
+        assert_eq!(vehicle_drive_velocity(at(0.0), at(3.0), vel, true), vel);
+        assert_eq!(vehicle_drive_velocity(at(2.0), at(3.0), vel, false).x, 35.0);
+    }
+
+    #[test]
+    fn repeated_states_do_not_become_stop_and_go() {
+        let (at60, at30) = (simulated_error(1000.0 / 60.0), simulated_error(1000.0 / 30.0));
+        println!("rms error: 60 fps sender {at60:.3} m, 30 fps sender {at30:.3} m");
+        assert!(at60 < 0.14, "{at60}");
+        assert!(at30 < 0.11, "{at30}");
     }
 }

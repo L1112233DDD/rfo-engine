@@ -1,11 +1,12 @@
 ﻿#![cfg(windows)]
 
 mod client_lua;
+mod diag;
 mod logic;
 mod outfit;
 
 use logic::{
-    find_vehicle_host, Cadence, ClockSync, EntityStore, InterpBuffer, ReadyGate, ShotLatch, SnapshotAssembler,
+    find_vehicle_host, vehicle_drive_velocity, Cadence, ClockSync, EntityStore, InterpBuffer, ReadyGate, ShotLatch, SnapshotAssembler,
     SnapshotSample, TaskGoal, TaskThrottle, UdpLink, VehCandidate, VehHost, VelocityEstimator, TASK_MOVE_M,
 };
 
@@ -332,6 +333,35 @@ pub(crate) struct RemotePeerTarget {
 }
 
 static REMOTE_PEERS: Mutex<Vec<RemotePeerTarget>> = Mutex::new(Vec::new());
+static DIAG: Mutex<diag::Diag> = Mutex::new(diag::Diag::new());
+/// Whether player state currently leaves over UDP.
+static TX_UDP: AtomicBool = AtomicBool::new(false);
+const DIAG_PERIOD_MS: u64 = 5000;
+
+fn diag_peer(id: Uuid, f: impl FnOnce(&mut diag::Peer)) {
+    if let Ok(mut d) = DIAG.lock() {
+        f(d.peer(id));
+    }
+}
+
+/// Script fiber: writes the diagnostics of the window that just ended.
+fn write_diag(peers: &[RemotePeerTarget]) {
+    let source = INTERP_SOURCE.lock().ok().and_then(|g| g.clone());
+    let link = diag::Link {
+        clock_offset_ms: source.and_then(|(_, c)| c.lock().ok().map(|c| c.offset_ms())).unwrap_or(0),
+        rtt_ms: CURRENT_PING_MS.load(Ordering::Relaxed),
+        tx_udp: TX_UDP.load(Ordering::Relaxed),
+    };
+    let live: Vec<Uuid> = peers.iter().map(|p| p.id).collect();
+    let lines = match DIAG.lock() {
+        Ok(mut d) => d.report(now_ms(), &live, &link),
+        Err(_) => return,
+    };
+    for line in lines {
+        log_line(&line);
+    }
+}
+
 /// The live session's interpolation buffers and clock; `None` while disconnected.
 static INTERP_SOURCE: Mutex<Option<(Arc<Mutex<SnapshotSync>>, Arc<Mutex<ClockSync>>)>> = Mutex::new(None);
 
@@ -342,11 +372,21 @@ fn sample_remote_peers() -> Vec<RemotePeerTarget> {
     if let Some((snaps, clock)) = source {
         let now = now_ms();
         let rtt_ms = CURRENT_PING_MS.load(Ordering::Relaxed) as u64;
-        let render_time = clock.lock().map(|c| c.render_time(now, rtt_ms)).unwrap_or(now);
+        let (render_time, offset) = clock
+            .lock()
+            .map(|c| (c.render_time(now, rtt_ms), c.offset_ms()))
+            .unwrap_or((now, 0));
         if let Ok(mut sync) = snaps.lock() {
             sync.tracks.retain(|_, tr| now.saturating_sub(tr.last_seen_ms) < 6000);
             out.reserve(sync.tracks.len());
             for (pid, tr) in sync.tracks.iter() {
+                if let Some(newest) = tr.newest_server_ms {
+                    diag_peer(*pid, |d| {
+                        d.age_ms.add((now as i64 + offset - newest as i64) as f32);
+                        d.samples += 1;
+                        d.extrapolated += u32::from(render_time > newest);
+                    });
+                }
                 if let Some(s) = tr.interp.sample(render_time) {
                     out.push(RemotePeerTarget {
                         id: *pid,
@@ -2354,18 +2394,21 @@ pub(crate) mod vicehook {
                     entry.veh = [0, 0];
                     entry.in_veh_seat = -128;
                     veh_alive = false;
+                    crate::diag_peer(peer.id, |d| d.spawn("veh:model-changed"));
                 }
                 if !veh_alive {
                     entry.veh = [0, 0];
                     if let Some(rv) = take_pooled(api, recycled_vehs, desired_vmodel) {
                         entry.veh = rv;
                         entry.veh_model = desired_vmodel;
+                        crate::diag_peer(peer.id, |d| d.spawn("veh:pooled"));
                     }
                     if entry.veh == [0, 0]
                         && now.saturating_sub(entry.last_veh_try_ms) > 2200
                         && !pool_full(recycled_vehs, VEH_POOL_CAP, "vehicle")
                     {
                         entry.last_veh_try_ms = now;
+                        crate::diag_peer(peer.id, |d| d.spawn("veh:spawn-call"));
                         if let Some(sv) = api.spawn_vehicle {
                             let vpos = [peer.ext.veh_pos.x, peer.ext.veh_pos.y, peer.ext.veh_pos.z];
                             let mut out_v = [0u64; 2];
@@ -2387,8 +2430,12 @@ pub(crate) mod vicehook {
                 if veh_alive && !local_at_wheel {
                     let v_cur = entity_coords(api, entry.veh).unwrap_or(peer.ext.veh_pos);
                     let v_drift = v_cur.dist2(peer.ext.veh_pos).sqrt();
+                    crate::diag_peer(peer.id, |d| d.veh_err_m.add(v_drift));
+                    let mut snapped = false;
                     if (peer.in_vehicle && v_drift > 2.4) || (!peer.in_vehicle && v_drift > 2.0) {
                         if (api.native_exists)(natives::SET_ENTITY_COORDS_NO_OFFSET) {
+                            snapped = true;
+                            crate::diag_peer(peer.id, |d| d.veh_snaps += 1);
                             let xy_packed = (peer.ext.veh_pos.x.to_bits() as u64)
                                 | ((peer.ext.veh_pos.y.to_bits() as u64) << 32);
                             let z_bits = peer.ext.veh_pos.z.to_bits() as u64;
@@ -2424,10 +2471,8 @@ pub(crate) mod vicehook {
                     }
                     if peer.in_vehicle {
                         // Velocity spring-damper keeps suspension & tire physics natural with zero lag!
-                        let vx = peer.ext.vel.x + (peer.ext.veh_pos.x - v_cur.x) * 5.0;
-                        let vy = peer.ext.vel.y + (peer.ext.veh_pos.y - v_cur.y) * 5.0;
-                        let vz = peer.ext.vel.z + (peer.ext.veh_pos.z - v_cur.z) * 3.5;
-                        set_entity_velocity(api, entry.veh, vx, vy, vz);
+                        let v = vehicle_drive_velocity(v_cur, peer.ext.veh_pos, peer.ext.vel, snapped);
+                        set_entity_velocity(api, entry.veh, v.x, v.y, v.z);
                         if entry.engine_on_veh != entry.veh && (api.native_exists)(natives::SET_VEHICLE_ENGINE_ON) {
                             entry.engine_on_veh = entry.veh;
                             (api.native_init)(natives::SET_VEHICLE_ENGINE_ON);
@@ -2452,6 +2497,7 @@ pub(crate) mod vicehook {
             if dist <= 350.0 {
                 if ped_exists(api, entry.ped) && entry.ped_model != desired_model {
                     release_entity(api, recycled_peds, entry.ped_real_model, entry.ped, natives::DELETE_PED);
+                    crate::diag_peer(peer.id, |d| d.spawn("ped:model-changed"));
                     entry.ped = [0, 0];
                     entry.pvp_applied = None;
                     entry.in_veh_seat = -128;
@@ -2459,12 +2505,16 @@ pub(crate) mod vicehook {
                 }
 
                 if !ped_exists(api, entry.ped) {
+                    if entry.ped != [0, 0] {
+                        crate::diag_peer(peer.id, |d| d.spawn("ped:vanished"));
+                    }
                     entry.ped = [0, 0];
                     entry.outfit.forget_ped();
                     entry.health = ReadyGate::default();
                     entry.move_task.reset();
                     if let Some(reused) = take_pooled(api, recycled_peds, desired_model) {
                         entry.ped = reused;
+                        crate::diag_peer(peer.id, |d| d.spawn("ped:pooled"));
                         entry.ped_model = desired_model;
                         entry.ped_real_model = desired_model;
                         if (api.native_exists)(natives::RESURRECT_PED) {
@@ -2482,6 +2532,7 @@ pub(crate) mod vicehook {
                         && !pool_full(recycled_peds, PED_POOL_CAP, "player ped")
                     {
                         entry.last_spawn_try_ms = now;
+                        crate::diag_peer(peer.id, |d| d.spawn("ped:spawn-call"));
                         if let Some(sp) = api.spawn_ped {
                             let raw_pos = [peer.pos.x, peer.pos.y, peer.pos.z];
                             let mut out_ped = [0u64; 2];
@@ -2649,6 +2700,7 @@ pub(crate) mod vicehook {
                             }
                             teleport_ped(api, entry.ped, peer.pos.x, peer.pos.y, peer.pos.z);
                             place_on_ground(api, entry.ped);
+                            crate::diag_peer(peer.id, |d| d.ped_snaps += 1);
                         }
 
                         // B) On-Foot Actions & Zero-Lag Velocity-Blended Locomotion!
@@ -2666,6 +2718,7 @@ pub(crate) mod vicehook {
                         let dy = peer.pos.y - av_pos.y;
                         let dz = (peer.pos.z - av_pos.z).abs();
                         let d_xy = (dx * dx + dy * dy).sqrt();
+                        crate::diag_peer(peer.id, |d| d.ped_err_m.add((d_xy * d_xy + dz * dz).sqrt()));
 
                         if peer_downed || peer_scenario {
                             entry.move_task.reset();
@@ -2693,7 +2746,9 @@ pub(crate) mod vicehook {
                                 if !entry.was_in_scenario || now.saturating_sub(entry.last_task_ms) > 4000 {
                                     entry.was_in_scenario = true;
                                     entry.last_task_ms = now;
+                                    crate::diag_peer(peer.id, |d| d.tasks += 1);
                                     if d_xy > 1.2 {
+                                        crate::diag_peer(peer.id, |d| d.ped_snaps += 1);
                                         teleport_ped(api, entry.ped, peer.pos.x, peer.pos.y, peer.pos.z);
                                         place_on_ground(api, entry.ped);
                                     }
@@ -2748,6 +2803,7 @@ pub(crate) mod vicehook {
 
                                 // Tight obstacle/rock bypass: snap cleanly if > 2.8m behind so avatar never gets stuck behind rocks/curbs!
                                 if d_xy > 2.8 || dz > 2.8 {
+                                    crate::diag_peer(peer.id, |d| d.ped_snaps += 1);
                                     teleport_ped(api, entry.ped, peer.pos.x, peer.pos.y, peer.pos.z);
                                     place_on_ground(api, entry.ped);
                                 } else if d_xy > 0.22 && !peer_jumping && !peer_climbing {
@@ -2819,6 +2875,7 @@ pub(crate) mod vicehook {
                                         if !entry.was_melee || now.saturating_sub(entry.last_task_ms) >= 900 {
                                             entry.was_melee = true;
                                             entry.last_task_ms = now;
+                                            crate::diag_peer(peer.id, |d| d.tasks += 1);
                                             (api.native_init)(natives::TASK_COMBAT_PED);
                                             (api.native_push64)(entry.ped[0]);
                                             (api.native_push64)(entry.ped[1]);
@@ -2849,6 +2906,7 @@ pub(crate) mod vicehook {
                                     };
                                     let goal = TaskGoal { aiming: true, speed: spd, dest: peer.pos, aim: aim_t };
                                     if entry.move_task.should_issue(now, 160, goal) {
+                                        crate::diag_peer(peer.id, |d| d.tasks += 1);
                                         if (api.native_exists)(natives::TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD) {
                                             let dst_xy = (peer.pos.x.to_bits() as u64) | ((peer.pos.y.to_bits() as u64) << 32);
                                             let aim_xy = (aim_t.x.to_bits() as u64) | ((aim_t.y.to_bits() as u64) << 32);
@@ -2920,6 +2978,7 @@ pub(crate) mod vicehook {
                                     if entry.move_task.should_issue(now, 140, goal)
                                         && (api.native_exists)(natives::TASK_GO_TO_COORD_ANY_MEANS)
                                     {
+                                        crate::diag_peer(peer.id, |d| d.tasks += 1);
                                         let xy_p = (tx.to_bits() as u64) | ((ty.to_bits() as u64) << 32);
                                         (api.native_init)(natives::TASK_GO_TO_COORD_ANY_MEANS);
                                         (api.native_push64)(entry.ped[0]);
@@ -4621,6 +4680,7 @@ pub(crate) mod vicehook {
         let mut sampler = LocalSampler::new();
         let mut seen_epoch = SESSION_EPOCH.load(Ordering::Acquire);
         let mut shot_latch = ShotLatch::default();
+        let mut diag_due = Cadence::default();
 
         loop {
             let Some(api) = API.get() else {
@@ -4645,6 +4705,7 @@ pub(crate) mod vicehook {
                 lua_vm.reload_scripts(&[]);
             }
 
+            let frame_start = Instant::now();
             // Before the Lua tick, so scripts and replicas see the same peer positions.
             let peers = crate::sample_remote_peers();
 
@@ -4817,6 +4878,13 @@ pub(crate) mod vicehook {
                 // 5. Execute Client Lua 5.4 on_tick hooks EVERY frame (flicker-free UI + F8 Menu!)
                 lua_vm.tick();
 
+                if let Ok(mut d) = crate::DIAG.lock() {
+                    d.frame(frame_start.elapsed().as_secs_f32() * 1000.0);
+                }
+                if diag_due.due(now_ms(), crate::DIAG_PERIOD_MS) {
+                    crate::write_diag(&peers);
+                }
+
                 (api.script_wait)(0);
             }
         }
@@ -4957,6 +5025,7 @@ fn read_local_state() -> (Vec3, f32, f32, bool, bool, PeerExtState, Option<World
 struct PeerInterpTrack {
     name: String,
     last_seen_ms: u64,
+    newest_server_ms: Option<u64>,
     interp: InterpBuffer,
 }
 
@@ -4965,13 +5034,15 @@ struct SnapshotSync {
     assembler: SnapshotAssembler,
     tracks: HashMap<Uuid, PeerInterpTrack>,
     predicted_pos: Vec3,
+    /// Transport of the snapshot being applied.
+    via_udp: bool,
 }
 
 impl SnapshotSync {
     fn apply(&mut self, ready: Vec<(Snapshot, bool)>, my_id: Uuid, last_ack: &AtomicU32) {
         for (snap, complete) in ready {
             last_ack.store(snap.tick, Ordering::Relaxed);
-            handle_snapshot(&snap, complete, my_id, &mut self.tracks, &mut self.predicted_pos);
+            handle_snapshot(&snap, complete, my_id, self.via_udp, &mut self.tracks, &mut self.predicted_pos);
         }
     }
 }
@@ -5031,6 +5102,9 @@ impl Drop for SessionGuard {
         if let Ok(mut g) = PEER_OUTFITS.lock() {
             g.clear();
         }
+        if let Ok(mut d) = DIAG.lock() {
+            d.clear();
+        }
         SESSION_EPOCH.fetch_add(1, Ordering::AcqRel);
     }
 }
@@ -5081,6 +5155,7 @@ fn connect_and_run(cfg: RfoConfig) {
         assembler: SnapshotAssembler::default(),
         tracks: HashMap::new(),
         predicted_pos: Vec3::default(),
+        via_udp: false,
     }));
     let clock = Arc::new(Mutex::new(ClockSync::default()));
     let mut reader = FrameReader::new();
@@ -5220,6 +5295,7 @@ fn connect_and_run(cfg: RfoConfig) {
                                     players,
                                     entities,
                                 );
+                                sync.via_udp = true;
                                 sync.apply(ready, my_id, &ack_ref);
                             }
                         }
@@ -5279,6 +5355,7 @@ fn connect_and_run(cfg: RfoConfig) {
         let last_u_ms = udp_alive_ms.load(Ordering::Relaxed);
         let udp_plan = udp_link.plan(now, last_u_ms);
         let udp_active = udp_sock.is_some() && udp_plan.send_state;
+        TX_UDP.store(udp_active, Ordering::Relaxed);
 
         // 2. Send Authoritative Entity Messages (high-rate EntityUpdate over UDP; Spawn/Damage/Despawn over TCP!)
         let ent_msgs: Vec<OutboundEntityMsg> = OUTBOUND_ENTITY_MSGS
@@ -5480,6 +5557,7 @@ fn connect_and_run(cfg: RfoConfig) {
                 Some(ServerMsg::Snapshot(snap)) => {
                     if let Ok(mut sync) = snaps.lock() {
                         let ready = sync.assembler.push_full(snap);
+                        sync.via_udp = false;
                         sync.apply(ready, my_id, &last_ack_tick);
                     }
                 }
@@ -5627,6 +5705,7 @@ fn handle_snapshot(
     snap: &Snapshot,
     complete: bool,
     my_id: Uuid,
+    via_udp: bool,
     peer_tracks: &mut HashMap<Uuid, PeerInterpTrack>,
     predicted_pos: &mut Vec3,
 ) {
@@ -5650,8 +5729,11 @@ fn handle_snapshot(
             let tr = peer_tracks.entry(p.id).or_insert_with(|| PeerInterpTrack {
                 name: p.name.clone(),
                 last_seen_ms: now_t,
+                newest_server_ms: None,
                 interp: InterpBuffer::new(),
             });
+            diag_peer(p.id, |d| d.received(now_t, via_udp));
+            tr.newest_server_ms = tr.newest_server_ms.max(Some(snap.server_time_ms));
             tr.name = p.name.clone();
             tr.last_seen_ms = now_t;
             tr.interp.push(SnapshotSample {
