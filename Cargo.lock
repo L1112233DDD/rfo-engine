@@ -2901,7 +2901,7 @@ checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
 name = "rfo-bridge"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "mlua",
@@ -2915,7 +2915,7 @@ dependencies = [
 
 [[package]]
 name = "rfo-launcher"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "ed25519-dalek",
@@ -2937,7 +2937,7 @@ dependencies = [
 
 [[package]]
 name = "rfo-server"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "mlua",
@@ -2954,7 +2954,7 @@ dependencies = [
 
 [[package]]
 name = "rfo-shared"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "serde",
