@@ -8,10 +8,11 @@ mod outfit;
 mod watch;
 
 use logic::{
-    find_vehicle_host, goto_lead_m, hold_if_stale, may_remove_car, revive_cleanup, server_addr_candidates,
+    catch_up_blend, catch_up_rate, find_vehicle_host, goto_lead_m, goto_reissue_m, heading_from_game, heading_gap_deg,
+    heading_to_game, hold_if_stale, npc_lease_over, travel_dir, SpawnDesk, SpawnKey, Spawned, PUSH_M, may_remove_car, revive_cleanup, server_addr_candidates,
     vehicle_drive_velocity, vehicle_snap_m, AdaptiveDelay, Cadence, ClockSync, EntityStore, HeldCars, HitAccumulator,
-    InterpBuffer, LocalCar, ReadyGate, ReplicaPed, WeaponSync, UNARMED, ShotLatch, SnapshotAssembler, GOTO_REISSUE_M,
-    SnapshotSample, TaskGoal, TaskThrottle, UdpLink, VehCandidate, VehHost, VelocityEstimator, TASK_MOVE_M,
+    InterpBuffer, LocalCar, ReadyGate, ReplicaPed, WeaponSync, UNARMED, ShotLatch, SnapshotAssembler,
+    SnapshotSample, TaskGoal, TaskThrottle, UdpLink, VehCandidate, VehHost, VelocityEstimator,
 };
 
 use rfo_shared::{
@@ -125,6 +126,7 @@ mod natives {
     pub const TASK_START_SCENARIO_IN_PLACE_HASH: u64 = 0xedd6_eab0_adb4_abc9;
     pub const TASK_GO_TO_COORD_ANY_MEANS: u64 = 0x8705_c177_a43b_b734;
     pub const SET_PED_DESIRED_MOVE_BLEND_RATIO: u64 = 0x8e96_ed3a_e167_d537;
+    pub const SET_PED_MOVE_RATE_OVERRIDE: u64 = 0x5af5_c62e_f7a4_07f0; // 0x05DFEEA1.cs:16134 (ped, 1.15)
     pub const SET_PED_KEEP_TASK: u64 = 0xf043_fd10_68e2_c789;
     pub const TASK_STAND_STILL: u64 = 0x126c_e6a6_6e64_1ec1;
     pub const TASK_ACHIEVE_HEADING: u64 = 0x6780_e0c2_6c46_c5c8;
@@ -831,6 +833,12 @@ pub(crate) mod vicehook {
                 kb_reg(rfo_keyboard_handler);
             }
             script_register(our_hmod, rfo_script_main);
+            // Same signature: in this ViceHook the export is a jump to scriptRegister, one fiber per call.
+            // [rva 0x1D040 | ViceHook.dll sha256 a08738a5 | dumpbin | not verified live]
+            match proc::<FnScriptRegister>(hvh, b"scriptRegisterAdditionalThread\0") {
+                Some(additional) => additional(our_hmod, rfo_spawn_main),
+                None => script_register(our_hmod, rfo_spawn_main),
+            }
             VICEHOOK_REGISTERED.store(true, Ordering::Release);
             log_line("ViceHook.dll attached -> Raw KeyboardHandler + Client Lua 5.4 VM registered");
             true
@@ -1365,7 +1373,7 @@ pub(crate) mod vicehook {
             let st = crate::current_live_state();
             let pos = [st.pos.x, st.pos.y, st.pos.z + 0.15];
             let mut new_ped = [0u64; 2];
-            if !timed_call("vh_spawn_ped", || sp(model_hash64, &pos, st.heading, &mut new_ped))
+            if !timed_call("vh_spawn_ped", || sp(model_hash64, &pos, heading_to_game(st.heading), &mut new_ped))
                 || (new_ped[0] == 0 && new_ped[1] == 0)
             {
                 return false;
@@ -1636,7 +1644,7 @@ pub(crate) mod vicehook {
                 st.pos.z + 0.4,
             ];
             let mut out_veh = [0u64; 2];
-            let ok = timed_call("vh_spawn_vehicle", || sv(hash, &spawn_pos, st.heading, &mut out_veh));
+            let ok = timed_call("vh_spawn_vehicle", || sv(hash, &spawn_pos, heading_to_game(st.heading), &mut out_veh));
             if ok
                 && warp
                 && (out_veh[0] != 0 || out_veh[1] != 0)
@@ -2687,12 +2695,107 @@ pub(crate) mod vicehook {
         }
     }
 
+    struct SpawnJob {
+        key: SpawnKey,
+        model: u64,
+        /// Tried when `model` cannot be spawned; 0 for none.
+        fallback: u64,
+        pos: Vec3,
+        heading_deg: f32,
+    }
+
+    static SPAWN_JOBS: Mutex<VecDeque<SpawnJob>> = Mutex::new(VecDeque::new());
+    static SPAWN_DONE: Mutex<Vec<(SpawnKey, Spawned)>> = Mutex::new(Vec::new());
+
+    fn queue_spawn(desk: &mut SpawnDesk, now: u64, job: SpawnJob) {
+        if desk.request(job.key, now) {
+            if let Ok(mut q) = SPAWN_JOBS.lock() {
+                // Players first: an NPC can wait.
+                if matches!(job.key, SpawnKey::Npc(_)) { q.push_back(job) } else { q.push_front(job) }
+            }
+        }
+    }
+
+    /// Second script fiber. ViceHook's spawn calls wait up to 300 frames for the model; here only
+    /// this fiber waits, and the frame loop keeps driving everybody else. No `timed` or `watch`:
+    /// both belong to the frame loop. No lock is held across a spawn.
+    extern "C" fn rfo_spawn_main() {
+        loop {
+            let Some(api) = API.get() else {
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            };
+            let job = SPAWN_JOBS.lock().ok().and_then(|mut q| q.pop_front());
+            if let Some(job) = job {
+                let pos = [job.pos.x, job.pos.y, job.pos.z];
+                let heading = heading_to_game(job.heading_deg);
+                let spawn = match job.key {
+                    SpawnKey::PeerVehicle(_) => api.spawn_vehicle,
+                    SpawnKey::PeerPed(_) | SpawnKey::Npc(_) => api.spawn_ped,
+                };
+                let mut got = Spawned { wanted: job.model, model: 0, ent: [0, 0] };
+                for model in [job.model, job.fallback] {
+                    let mut ent = [0u64; 2];
+                    // SAFETY: script fiber; both exports share this signature and write one handle.
+                    let ok = model != 0 && spawn.is_some_and(|f| unsafe { f(model, &pos, heading, &mut ent) });
+                    if ok && ent != [0, 0] {
+                        got.model = model;
+                        got.ent = ent;
+                        break;
+                    }
+                }
+                if got.ent == [0, 0] {
+                    log_line(&format!("spawn of 0x{:X} failed for {:?}", job.model, job.key));
+                }
+                if let Ok(mut d) = SPAWN_DONE.lock() {
+                    d.push((job.key, got));
+                }
+            }
+            // SAFETY: script fiber.
+            unsafe { (api.script_wait)(0) };
+        }
+    }
+
+    /// Moves finished spawns to the desk and removes those nobody came for.
+    unsafe fn collect_spawns(
+        api: &Api,
+        desk: &mut SpawnDesk,
+        peds: &mut Vec<(u64, [u64; 2])>,
+        vehs: &mut VehPool,
+    ) {
+        let now = now_ms();
+        let done = SPAWN_DONE.lock().map(|mut d| std::mem::take(&mut *d)).unwrap_or_default();
+        let mut orphans: Vec<_> = done.into_iter().filter_map(|(k, s)| desk.finish(k, s, now)).collect();
+        orphans.extend(desk.unclaimed(now));
+        for (key, s) in orphans {
+            discard_spawn(api, key, s, peds, vehs);
+        }
+    }
+
+    unsafe fn discard_spawn(
+        api: &Api,
+        key: SpawnKey,
+        s: Spawned,
+        peds: &mut Vec<(u64, [u64; 2])>,
+        vehs: &mut VehPool,
+    ) {
+        if s.ent == [0, 0] {
+            return;
+        }
+        match key {
+            SpawnKey::PeerVehicle(_) => release_vehicle(api, vehs, s.model, s.ent),
+            _ => release_entity(api, peds, s.model, s.ent, natives::DELETE_PED),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     unsafe fn sync_and_draw_remote_peers(
         api: &Api,
         avatars: &mut HashMap<Uuid, SpawnedPeerAvatar>,
         net_npcs: &HashMap<u64, TrackedNetNpc>,
         recycled_peds: &mut Vec<(u64, [u64; 2])>,
         recycled_vehs: &mut VehPool,
+        desk: &mut SpawnDesk,
         local_ped: [u64; 2],
         local: &LiveState,
         local_car: [u64; 2],
@@ -2808,24 +2911,34 @@ pub(crate) mod vicehook {
                         entry.veh_model = desired_vmodel;
                         crate::diag_peer(peer.id, |d| d.spawn("veh:pooled"));
                     }
+                    let key = SpawnKey::PeerVehicle(peer.id);
+                    if entry.veh == [0, 0] {
+                        match desk.take(key) {
+                            Some(got) if got.wanted == desired_vmodel && got.ent != [0, 0] => {
+                                entry.veh = got.ent;
+                                entry.veh_model = desired_vmodel;
+                                place_on_ground(api, got.ent);
+                            }
+                            Some(got) => discard_spawn(api, key, got, recycled_peds, recycled_vehs),
+                            None => {}
+                        }
+                    }
                     if entry.veh == [0, 0]
                         && now.saturating_sub(entry.last_veh_try_ms) > 2200
+                        && !desk.busy(key, now)
                         && !pool_full(&recycled_vehs.parked, VEH_POOL_CAP, "vehicle")
                         && recycled_vehs.held.len() < VEH_POOL_CAP
                     {
                         entry.last_veh_try_ms = now;
                         crate::diag_peer(peer.id, |d| d.spawn("veh:spawn-call"));
-                        if let Some(sv) = api.spawn_vehicle {
-                            let vpos = [peer.ext.veh_pos.x, peer.ext.veh_pos.y, peer.ext.veh_pos.z];
-                            let mut out_v = [0u64; 2];
-                            if timed_call("vh_spawn_vehicle", || sv(desired_vmodel, &vpos, peer.ext.veh_rot.z, &mut out_v))
-                                && (out_v[0] != 0 || out_v[1] != 0)
-                            {
-                                entry.veh = out_v;
-                                entry.veh_model = desired_vmodel;
-                                place_on_ground(api, out_v);
-                            }
-                        }
+                        queue_spawn(desk, now, SpawnJob {
+                            key,
+                            model: desired_vmodel,
+                            fallback: 0,
+                            pos: peer.ext.veh_pos,
+                            // The vehicle rotation is in radians on the wire.
+                            heading_deg: heading_from_game(peer.ext.veh_rot.z),
+                        });
                     }
                 }
                 if !veh_alive {
@@ -2935,47 +3048,43 @@ pub(crate) mod vicehook {
                         place_on_ground(api, reused);
                         set_replica_lockdown(api, reused, true);
                     }
+                    let key = SpawnKey::PeerPed(peer.id);
+                    if entry.ped == [0, 0] {
+                        match desk.take(key) {
+                            Some(got) if got.wanted == desired_model && got.ent != [0, 0] => {
+                                entry.set_ped(got.ent);
+                                entry.ped_model = desired_model;
+                                entry.ped_real_model = got.model;
+                                for hash in [natives::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, natives::SET_PED_KEEP_TASK] {
+                                    if (api.native_exists)(hash) {
+                                        (api.native_init)(hash);
+                                        push_all(api, &[got.ent[0], got.ent[1], 1]);
+                                        (api.native_call)();
+                                    }
+                                }
+                                set_replica_lockdown(api, got.ent, true);
+                                // The peer walked on while the model was loading.
+                                teleport_ped(api, got.ent, peer.pos.x, peer.pos.y, peer.pos.z);
+                                place_on_ground(api, got.ent);
+                            }
+                            Some(got) => discard_spawn(api, key, got, recycled_peds, recycled_vehs),
+                            None => {}
+                        }
+                    }
                     if entry.ped == [0, 0]
                         && now.saturating_sub(entry.last_spawn_try_ms) > 2200
+                        && !desk.busy(key, now)
                         && !pool_full(recycled_peds, PED_POOL_CAP, "player ped")
                     {
                         entry.last_spawn_try_ms = now;
                         crate::diag_peer(peer.id, |d| d.spawn("ped:spawn-call"));
-                        if let Some(sp) = api.spawn_ped {
-                            let raw_pos = [peer.pos.x, peer.pos.y, peer.pos.z];
-                            let mut out_ped = [0u64; 2];
-                            let mut real_model = desired_model;
-                            let mut spawned_ok = timed_call("vh_spawn_ped", || {
-                                sp(desired_model, &raw_pos, peer.heading, &mut out_ped)
-                            });
-                            if !spawned_ok && desired_model != MODEL_LUCIA {
-                                real_model = MODEL_LUCIA;
-                                spawned_ok = timed_call("vh_spawn_ped", || {
-                                    sp(MODEL_LUCIA, &raw_pos, peer.heading, &mut out_ped)
-                                });
-                            }
-                            if spawned_ok && (out_ped[0] != 0 || out_ped[1] != 0) {
-                                entry.set_ped(out_ped);
-                                entry.ped_model = desired_model;
-                                entry.ped_real_model = real_model;
-                                if (api.native_exists)(natives::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS) {
-                                    (api.native_init)(natives::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS);
-                                    (api.native_push64)(out_ped[0]);
-                                    (api.native_push64)(out_ped[1]);
-                                    (api.native_push64)(1);
-                                    (api.native_call)();
-                                }
-                                if (api.native_exists)(natives::SET_PED_KEEP_TASK) {
-                                    (api.native_init)(natives::SET_PED_KEEP_TASK);
-                                    (api.native_push64)(out_ped[0]);
-                                    (api.native_push64)(out_ped[1]);
-                                    (api.native_push64)(1);
-                                    (api.native_call)();
-                                }
-                                set_replica_lockdown(api, out_ped, true);
-                                place_on_ground(api, out_ped);
-                            }
-                        }
+                        queue_spawn(desk, now, SpawnJob {
+                            key,
+                            model: desired_model,
+                            fallback: if desired_model == MODEL_LUCIA { 0 } else { MODEL_LUCIA },
+                            pos: peer.pos,
+                            heading_deg: peer.heading,
+                        });
                     }
                 }
 
@@ -3148,7 +3257,7 @@ pub(crate) mod vicehook {
                                         (api.native_init)(natives::SET_ENTITY_HEADING);
                                         (api.native_push64)(entry.ped[0]);
                                         (api.native_push64)(entry.ped[1]);
-                                        (api.native_push64)(peer.heading.to_bits() as u64);
+                                        (api.native_push64)(f_bits(heading_to_game(peer.heading)));
                                         (api.native_call)();
                                     }
                                     if (api.native_exists)(natives::TASK_USE_NEAREST_SCENARIO_TO_COORD_WARP) {
@@ -3199,8 +3308,8 @@ pub(crate) mod vicehook {
                                     crate::diag_peer(peer.id, |d| d.ped_snaps += 1);
                                     teleport_ped(api, entry.ped, peer.pos.x, peer.pos.y, peer.pos.z);
                                     place_on_ground(api, entry.ped);
-                                } else if d_xy > 0.22 && !peer_jumping && !peer_climbing {
-                                    // Velocity spring-damper locks avatar within <20cm of friend's true position while RAGE legs walk/run!
+                                } else if d_xy > PUSH_M && !peer_jumping && !peer_climbing {
+                                    // Too far for the legs alone: push as well.
                                     let vx = peer.ext.vel.x * 0.85 + dx * 4.4;
                                     let vy = peer.ext.vel.y * 0.85 + dy * 4.4;
                                     let z_err = peer.pos.z - av_pos.z;
@@ -3328,41 +3437,37 @@ pub(crate) mod vicehook {
                                 } else if peer.ext.move_mode >= 1 || d_xy > 0.45 {
                                     // Natural RAGE walking / running / sprinting on ground mesh!
                                     entry.on.last_move_mode = peer.ext.move_mode.max(1);
-                                    let rad = peer.heading.to_radians();
+                                    let (fx, fy) = travel_dir(peer.ext.vel, peer.heading);
                                     // A destination well ahead keeps the walk cycle running between reissues.
                                     // None when the peer stands: the ped only closes the gap.
-                                    let lead = goto_lead_m(peer.ext.move_mode);
-                                    let tx = peer.pos.x - rad.sin() * lead;
-                                    let ty = peer.pos.y + rad.cos() * lead;
-                                    let mut spd = match peer.ext.move_mode {
+                                    let mode = peer.ext.move_mode;
+                                    let lead = goto_lead_m(mode);
+                                    let dest = Vec3 { x: peer.pos.x + fx * lead, y: peer.pos.y + fy * lead, z: peer.pos.z };
+                                    let base = match mode {
                                         1 => 1.0f32,
                                         2 => 2.0f32,
                                         3 => 3.0f32,
                                         _ => if d_xy > 1.8 { 2.0f32 } else { 1.0f32 },
                                     };
-                                    if d_xy > 2.4 {
-                                        spd = (spd + 0.8).min(3.0);
-                                    }
-                                    let goal = TaskGoal {
-                                        aiming: false,
-                                        speed: spd,
-                                        dest: Vec3 { x: tx, y: ty, z: peer.pos.z },
-                                        aim: Vec3::default(),
-                                    };
-                                    if entry.on.move_task.should_issue_moved(now, 300, GOTO_REISSUE_M, goal)
+                                    let goal = TaskGoal { aiming: false, speed: base, dest, aim: Vec3::default() };
+                                    if entry.on.move_task.should_issue_moved(now, 300, goto_reissue_m(mode), goal)
                                         && (api.native_exists)(natives::TASK_GO_TO_COORD_ANY_MEANS)
                                     {
                                         crate::diag_peer(peer.id, |d| d.tasks += 1);
-                                        task_go_to(api, entry.ped, Vec3 { x: tx, y: ty, z: peer.pos.z }, spd);
+                                        task_go_to(api, entry.ped, dest, base);
                                     }
-                                    if now.saturating_sub(entry.on.last_task_ms) >= 140
+                                    let behind = if mode == 0 { 0.0 } else { dx * fx + dy * fy };
+                                    if now.saturating_sub(entry.on.last_task_ms) >= 100
                                         && (api.native_exists)(natives::SET_PED_DESIRED_MOVE_BLEND_RATIO)
                                     {
                                         entry.on.last_task_ms = now;
                                         (api.native_init)(natives::SET_PED_DESIRED_MOVE_BLEND_RATIO);
-                                        (api.native_push64)(entry.ped[0]);
-                                        (api.native_push64)(entry.ped[1]);
-                                        (api.native_push64)(spd.to_bits() as u64);
+                                        push_all(api, &[entry.ped[0], entry.ped[1], f_bits(catch_up_blend(base, behind))]);
+                                        (api.native_call)();
+                                    }
+                                    if has_native(api, natives::SET_PED_MOVE_RATE_OVERRIDE, "SET_PED_MOVE_RATE_OVERRIDE") {
+                                        (api.native_init)(natives::SET_PED_MOVE_RATE_OVERRIDE);
+                                        push_all(api, &[entry.ped[0], entry.ped[1], f_bits(catch_up_rate(behind))]);
                                         (api.native_call)();
                                     }
                                 } else {
@@ -3378,20 +3483,23 @@ pub(crate) mod vicehook {
                                             (api.native_call)();
                                         }
                                     }
-                                    if now.saturating_sub(entry.on.last_task_ms) >= 300 {
+                                    // Turning restarts the idle pose, so only for a turn one can see.
+                                    if now.saturating_sub(entry.on.last_task_ms) >= 300
+                                        && heading_gap_deg(entity_heading_handle(api, entry.ped), peer.heading).abs() > 8.0
+                                    {
                                         entry.on.last_task_ms = now;
                                         if (api.native_exists)(natives::TASK_ACHIEVE_HEADING) {
                                             (api.native_init)(natives::TASK_ACHIEVE_HEADING);
                                             (api.native_push64)(entry.ped[0]);
                                             (api.native_push64)(entry.ped[1]);
-                                            (api.native_push64)(peer.heading.to_bits() as u64);
+                                            (api.native_push64)(f_bits(heading_to_game(peer.heading)));
                                             (api.native_push64)(350);
                                             (api.native_call)();
                                         } else if (api.native_exists)(natives::SET_ENTITY_HEADING) {
                                             (api.native_init)(natives::SET_ENTITY_HEADING);
                                             (api.native_push64)(entry.ped[0]);
                                             (api.native_push64)(entry.ped[1]);
-                                            (api.native_push64)(peer.heading.to_bits() as u64);
+                                            (api.native_push64)(f_bits(heading_to_game(peer.heading)));
                                             (api.native_call)();
                                         }
                                     }
@@ -3445,6 +3553,8 @@ pub(crate) mod vicehook {
         }
     }
 
+    const MAX_OWNED_NPCS: usize = 8;
+
     struct PendingLocalNpc {
         ped: [u64; 2],
         model_hash: u64,
@@ -3471,6 +3581,8 @@ pub(crate) mod vicehook {
         move_task: TaskThrottle,
         last_known_game_hp: i32,
         hits: HitAccumulator,
+        /// Last fight, hit or change of owner.
+        last_active_ms: u64,
     }
 
     unsafe fn call_ped_bool_handle(api: &Api, ped: [u64; 2], native_hash: u64) -> bool {
@@ -3502,6 +3614,7 @@ pub(crate) mod vicehook {
         }
     }
 
+    /// Degrees, 0..360.
     unsafe fn entity_heading_handle(api: &Api, ent: [u64; 2]) -> f32 {
         if !(api.native_exists)(natives::GET_ENTITY_HEADING) {
             return 0.0;
@@ -3510,11 +3623,7 @@ pub(crate) mod vicehook {
         (api.native_push64)(ent[0]);
         (api.native_push64)(ent[1]);
         let hp = (api.native_call)() as *const f32;
-        if !hp.is_null() && (*hp).is_finite() {
-            *hp
-        } else {
-            0.0
-        }
+        if hp.is_null() { 0.0 } else { heading_from_game(*hp) }
     }
 
     unsafe fn entity_health_handle(api: &Api, ent: [u64; 2]) -> i32 {
@@ -3624,6 +3733,7 @@ pub(crate) mod vicehook {
         api: &Api,
         net_npcs: &mut HashMap<u64, TrackedNetNpc>,
         recycled_npcs: &mut Vec<(u64, [u64; 2])>,
+        desk: &mut SpawnDesk,
         pending_local: &mut HashMap<u64, PendingLocalNpc>,
         next_local_tag: &mut u64,
         last_pool_scan_ms: &mut u64,
@@ -3683,6 +3793,7 @@ pub(crate) mod vicehook {
                             move_task: Default::default(),
                             last_known_game_hp: hp_now,
                             hits: Default::default(),
+                            last_active_ms: now,
                         },
                     );
                 }
@@ -3703,6 +3814,7 @@ pub(crate) mod vicehook {
             .unwrap_or_default();
         for (nid, new_hp, _dmg, attacker, _wh) in damages {
             if let Some(npc) = net_npcs.get_mut(&nid) {
+                npc.last_active_ms = now;
                 if npc.health.is_ready(npc.ped)
                     && ped_exists(api, npc.ped)
                     && (attacker != Some(my_id) || new_hp <= 0.0)
@@ -3762,6 +3874,7 @@ pub(crate) mod vicehook {
             }
         }
 
+        let spawned: Vec<[u64; 2]> = pool_buf[..pool_count].iter().copied().filter(|p| desk.holds(*p)).collect();
         let is_reserved_ped = |cand: [u64; 2],
                                net_map: &HashMap<u64, TrackedNetNpc>,
                                rec_npcs: &[(u64, [u64; 2])],
@@ -3773,7 +3886,7 @@ pub(crate) mod vicehook {
             if avatars.values().any(|a| a.ped == cand) {
                 return true;
             }
-            if recycled_peer_peds.iter().any(|(_, p)| *p == cand) {
+            if recycled_peer_peds.iter().any(|(_, p)| *p == cand) || spawned.contains(&cand) {
                 return true;
             }
             if rec_npcs.iter().any(|(_, p)| *p == cand) {
@@ -3788,7 +3901,8 @@ pub(crate) mod vicehook {
             false
         };
 
-        // 3. Owner Discovery: Claim nearby combat/punched/shot NPCs + shared co-op proximity NPCs!
+        // 3. Share only the NPCs we are in a fight with. Every game fills its own streets: sharing
+        // bystanders too would put a copy of ours next to each of theirs.
         let has_nearby_friend = peers.iter().any(|p| {
             (p.pos.x.abs() > 1.0 || p.pos.y.abs() > 1.0) && p.pos.dist2(local_st.pos) <= 160.0 * 160.0
         });
@@ -3800,8 +3914,11 @@ pub(crate) mod vicehook {
 
         if pool_count > 0 && scan_due {
             *last_pool_scan_ms = now;
-            let mut ambient_candidates: Vec<(f32, [u64; 2], Vec3)> = Vec::new();
+            let mut room = if has_nearby_friend { MAX_OWNED_NPCS.saturating_sub(my_owned_count) } else { 0 };
             for &cand in &pool_buf[..pool_count] {
+                if room == 0 {
+                    break;
+                }
                 if is_reserved_ped(cand, net_npcs, recycled_npcs, pending_local) || !ped_exists(api, cand) {
                     continue;
                 }
@@ -3823,10 +3940,9 @@ pub(crate) mod vicehook {
                 let npc_fighting = call_ped_bool_handle(api, cand, natives::IS_PED_IN_MELEE_COMBAT)
                     || call_ped_bool_handle(api, cand, natives::IS_PED_RUNNING_MELEE_TASK)
                     || call_ped_bool_handle(api, cand, natives::IS_PED_SHOOTING);
-                let near_my_attack = dist <= 9.5
-                    && (local_st.melee_combat || local_st.shooting || local_st.aiming);
-
-                if hit_by_me || hit_me || npc_fighting || near_my_attack {
+                // `hit_me` stays set long after the fight, so it needs a fight to go with it.
+                if hit_by_me || (hit_me && npc_fighting) {
+                    room -= 1;
                     if hit_by_me && (api.native_exists)(natives::CLEAR_ENTITY_LAST_DAMAGE_ENTITY) {
                         (api.native_init)(natives::CLEAR_ENTITY_LAST_DAMAGE_ENTITY);
                         (api.native_push64)(cand[0]);
@@ -3864,58 +3980,7 @@ pub(crate) mod vicehook {
                         max_health: max_h as f32,
                         weapon_hash: wh,
                     });
-                } else if has_nearby_friend && dist <= 26.0 && my_owned_count < 10 {
-                    let mut in_veh = false;
-                    if (api.native_exists)(natives::IS_PED_IN_ANY_VEHICLE) {
-                        (api.native_init)(natives::IS_PED_IN_ANY_VEHICLE);
-                        (api.native_push64)(cand[0]);
-                        (api.native_push64)(cand[1]);
-                        (api.native_push64)(0);
-                        (api.native_push64)(0);
-                        (api.native_push64)(0);
-                        let vp = (api.native_call)() as *const i32;
-                        in_veh = !vp.is_null() && *vp != 0;
-                    }
-                    let dead = call_ped_bool_handle(api, cand, natives::IS_PED_DEAD_OR_DYING)
-                        || call_ped_bool_handle(api, cand, natives::IS_ENTITY_DEAD);
-                    if !in_veh && !dead {
-                        ambient_candidates.push((dist, cand, cpos));
-                    }
                 }
-            }
-
-            ambient_candidates.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-            let room = 10usize.saturating_sub(my_owned_count).min(2);
-            for (_, cand, cpos) in ambient_candidates.into_iter().take(room) {
-                let mhash = ped_model_64_handle(api, cand);
-                let max_h = get_max_health(api, cand).max(100);
-                let live_h = health_probe(api, cand);
-                let cur_h = entity_health_handle(api, cand).max(100);
-                let wh = ped_held_weapon_handle(api, cand);
-                mark_mission_and_damageable(api, cand);
-                if live_h > 0 {
-                    set_ped_max_health(api, cand, max_h);
-                }
-                *next_local_tag = next_local_tag.wrapping_add(1).max(1);
-                let ltag = *next_local_tag;
-                pending_local.insert(
-                    ltag,
-                    PendingLocalNpc {
-                        ped: cand,
-                        model_hash: mhash,
-                        claimed_ms: now,
-                    },
-                );
-                crate::queue_outbound_entity_msg(OutboundEntityMsg::Spawn {
-                    local_tag: ltag,
-                    kind: EntityKind::Npc,
-                    model_hash: mhash,
-                    pos: cpos,
-                    heading: entity_heading_handle(api, cand),
-                    health: cur_h as f32,
-                    max_health: max_h as f32,
-                    weapon_hash: wh,
-                });
             }
         }
 
@@ -3950,14 +4015,19 @@ pub(crate) mod vicehook {
                 let can_try = net_npcs
                     .get(&ent.net_id)
                     .map_or(true, |n| now.saturating_sub(n.last_spawn_try_ms) >= 1500);
-                if !can_try {
+                let key = SpawnKey::Npc(ent.net_id);
+                let delivered = desk.take(key);
+                if delivered.is_none() && (!can_try || desk.busy(key, now)) {
                     continue;
                 }
 
                 // Step 3a: Try adopting an already-present local ambient ped at the exact spot & model
-                let mut adopted_ped = [0u64; 2];
+                let mut adopted_ped = delivered.map_or([0, 0], |s| s.ent);
                 let mut from_pool = false;
                 for &cand in &pool_buf[..pool_count] {
+                    if adopted_ped != [0, 0] {
+                        break;
+                    }
                     if is_reserved_ped(cand, net_npcs, recycled_npcs, pending_local) || !ped_exists(api, cand) {
                         continue;
                     }
@@ -3982,6 +4052,9 @@ pub(crate) mod vicehook {
                     0x6BAF_D283_7072_9341 // Civilian fallback
                 };
                 let mut real_model = if primary != 0 { primary } else { fallback };
+                if let Some(s) = delivered.filter(|s| s.ent != [0, 0]) {
+                    real_model = s.model;
+                }
                 let mut reused = false;
                 if adopted_ped == [0, 0] {
                     recycled_npcs.retain(|(_, p)| ped_exists(api, *p));
@@ -3991,29 +4064,20 @@ pub(crate) mod vicehook {
                     }
                 }
 
-                if adopted_ped == [0, 0] && !pool_full(recycled_npcs, NPC_POOL_CAP, "npc") {
-                    if let Some(sp) = api.spawn_ped {
-                        let raw_pos = [ent.pos.x, ent.pos.y, ent.pos.z];
-                        let mut out_ped = [0u64; 2];
-                        let mut ok = primary != 0
-                            && timed_call("vh_spawn_ped", || sp(primary, &raw_pos, ent.heading, &mut out_ped));
-                        if !ok {
-                            real_model = fallback;
-                            if let Some(rp) = take_pooled(api, recycled_npcs, fallback) {
-                                out_ped = rp;
-                                reused = true;
-                                ok = true;
-                            } else {
-                                ok = timed_call("vh_spawn_ped", || sp(fallback, &raw_pos, ent.heading, &mut out_ped));
-                            }
-                        }
-                        if ok && (out_ped[0] != 0 || out_ped[1] != 0) {
-                            adopted_ped = out_ped;
-                            if !reused {
-                                place_on_ground(api, out_ped);
-                            }
-                        }
-                    }
+                if adopted_ped == [0, 0] && delivered.is_none() && !pool_full(recycled_npcs, NPC_POOL_CAP, "npc") {
+                    queue_spawn(desk, now, SpawnJob {
+                        key,
+                        model: real_model,
+                        fallback: if real_model == fallback { 0 } else { fallback },
+                        pos: ent.pos,
+                        heading_deg: ent.heading,
+                    });
+                    continue;
+                }
+                if delivered.is_some_and(|s| s.ent != [0, 0]) {
+                    // The owner's ped moved on while the model was loading.
+                    teleport_ped(api, adopted_ped, ent.pos.x, ent.pos.y, ent.pos.z);
+                    place_on_ground(api, adopted_ped);
                 }
                 if reused {
                     if (api.native_exists)(natives::RESURRECT_PED) {
@@ -4065,6 +4129,7 @@ pub(crate) mod vicehook {
                         move_task: Default::default(),
                         last_known_game_hp: init_h,
                         hits: Default::default(),
+                        last_active_ms: now,
                     },
                 );
             }
@@ -4153,6 +4218,24 @@ pub(crate) mod vicehook {
                             }
                         }
 
+                        if (flags & (16 | 64 | 128)) != 0 || cur_hp != entry.last_known_game_hp {
+                            entry.last_active_ms = now;
+                        }
+                        entry.last_known_game_hp = cur_hp;
+                        if npc_lease_over(now, entry.last_active_ms) {
+                            // Over: everyone drops their copy, ours walks on as an ordinary ped.
+                            if (api.native_exists)(natives::CLEAR_ENTITY_LAST_DAMAGE_ENTITY) {
+                                (api.native_init)(natives::CLEAR_ENTITY_LAST_DAMAGE_ENTITY);
+                                push_all(api, &[entry.ped[0], entry.ped[1]]);
+                                (api.native_call)();
+                            }
+                            crate::queue_outbound_entity_msg(OutboundEntityMsg::Despawn { net_id: ent.net_id });
+                            if let Some(old) = net_npcs.remove(&ent.net_id) {
+                                drop_net_npc(api, recycled_npcs, &old);
+                            }
+                            continue;
+                        }
+
                         let mut target_peer = None;
                         if (flags & (16 | 64)) != 0 {
                             let mut best: Option<(Uuid, f32)> = Some((my_id, cpos.dist2(local_st.pos)));
@@ -4182,6 +4265,7 @@ pub(crate) mod vicehook {
                     }
                 }
             } else {
+                entry.last_active_ms = now;
                 // Non-Owner Adopter: Lock random AI, detect OUR hits -> EntityDamage, and replicate owner state!
                 if entry.ai_blocked != Some(true) {
                     entry.ai_blocked = Some(true);
@@ -4260,7 +4344,7 @@ pub(crate) mod vicehook {
                     if d_xy > 3.0 || dz > 2.8 {
                         teleport_ped(api, entry.ped, ent.pos.x, ent.pos.y, ent.pos.z);
                         place_on_ground(api, entry.ped);
-                    } else if d_xy > 0.22 {
+                    } else if d_xy > PUSH_M {
                         let vx = ent.vel.x * 0.85 + dx * 4.2;
                         let vy = ent.vel.y * 0.85 + dy * 4.2;
                         let z_err = ent.pos.z - np_pos.z;
@@ -4364,19 +4448,20 @@ pub(crate) mod vicehook {
                             } else {
                                 1.0f32
                             };
-                            let rad = ent.heading.to_radians();
-                            let tx = ent.pos.x - rad.sin() * (TASK_MOVE_M + 0.5);
-                            let ty = ent.pos.y + rad.cos() * (TASK_MOVE_M + 0.5);
-                            let goal = TaskGoal {
-                                aiming: false,
-                                speed: spd,
-                                dest: Vec3 { x: tx, y: ty, z: ent.pos.z },
-                                aim: Vec3::default(),
+                            let mode = match ent.action_flags & (1 | 2 | 4) {
+                                0 => 0,
+                                f if f & 4 != 0 => 3,
+                                f if f & 2 != 0 => 2,
+                                _ => 1,
                             };
-                            if entry.move_task.should_issue(now, 160, goal)
+                            let (fx, fy) = travel_dir(ent.vel, ent.heading);
+                            let lead = goto_lead_m(mode);
+                            let dest = Vec3 { x: ent.pos.x + fx * lead, y: ent.pos.y + fy * lead, z: ent.pos.z };
+                            let goal = TaskGoal { aiming: false, speed: spd, dest, aim: Vec3::default() };
+                            if entry.move_task.should_issue_moved(now, 300, goto_reissue_m(mode), goal)
                                 && (api.native_exists)(natives::TASK_GO_TO_COORD_ANY_MEANS)
                             {
-                                task_go_to(api, entry.ped, Vec3 { x: tx, y: ty, z: ent.pos.z }, spd);
+                                task_go_to(api, entry.ped, dest, spd);
                             }
                         } else {
                             entry.move_task.reset();
@@ -4391,13 +4476,14 @@ pub(crate) mod vicehook {
                                 }
                             }
                             if now.saturating_sub(entry.last_task_ms) >= 320
+                                && heading_gap_deg(entity_heading_handle(api, entry.ped), ent.heading).abs() > 8.0
                                 && (api.native_exists)(natives::SET_ENTITY_HEADING)
                             {
                                 entry.last_task_ms = now;
                                 (api.native_init)(natives::SET_ENTITY_HEADING);
                                 (api.native_push64)(entry.ped[0]);
                                 (api.native_push64)(entry.ped[1]);
-                                (api.native_push64)(ent.heading.to_bits() as u64);
+                                (api.native_push64)(f_bits(heading_to_game(ent.heading)));
                                 (api.native_call)();
                             }
                         }
@@ -4672,7 +4758,7 @@ pub(crate) mod vicehook {
         // ---- fast tier: every frame ----
         let pos = read_vec3(api, natives::GET_ENTITY_COORDS, ped, 0);
         let cur_pos = pos.unwrap_or_default();
-        let cur_heading = read_f32(api, natives::GET_ENTITY_HEADING, &both).unwrap_or(0.0);
+        let cur_heading = read_f32(api, natives::GET_ENTITY_HEADING, &both).map_or(0.0, heading_from_game);
         let raw_h = read_i32(api, natives::GET_ENTITY_HEALTH, &both).map_or(max_h, |h| h.max(0) as f32);
         let mut health_pct = ((raw_h / max_h) * 100.0).clamp(0.0, 100.0);
         if is_downed {
@@ -4997,6 +5083,7 @@ pub(crate) mod vicehook {
         let mut last_npc_pool_scan_ms: u64 = 0;
         let mut recycled_peds: Vec<(u64, [u64; 2])> = Vec::new();
         let mut recycled_vehs = VehPool::default();
+        let mut desk = SpawnDesk::default();
         let mut sampler = LocalSampler::new();
         let mut seen_epoch = SESSION_EPOCH.load(Ordering::Acquire);
         let mut shot_latch = ShotLatch::default();
@@ -5031,6 +5118,8 @@ pub(crate) mod vicehook {
             }
 
             let frame_start = Instant::now();
+            // SAFETY: script fiber.
+            unsafe { collect_spawns(api, &mut desk, &mut recycled_peds, &mut recycled_vehs) };
             // Before the Lua tick, so scripts and replicas see the same peer positions.
             let peers = timed("peer_sample", crate::sample_remote_peers);
 
@@ -5180,6 +5269,7 @@ pub(crate) mod vicehook {
                         &net_npcs,
                         &mut recycled_peds,
                         &mut recycled_vehs,
+                        &mut desk,
                         my_ped_now,
                         &cur_st,
                         my_car,
@@ -5215,6 +5305,7 @@ pub(crate) mod vicehook {
                         api,
                         &mut net_npcs,
                         &mut recycled_npc_peds,
+                        &mut desk,
                         &mut pending_local_npcs,
                         &mut next_local_entity_tag,
                         &mut last_npc_pool_scan_ms,

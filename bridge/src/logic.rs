@@ -106,14 +106,132 @@ impl WarpGate {
 pub fn goto_lead_m(move_mode: u8) -> f32 {
     match move_mode {
         0 => 0.0,
-        1 => 2.0,
-        2 => 3.5,
-        _ => 5.0,
+        1 => 3.0,
+        2 => 6.0,
+        _ => 9.0,
     }
 }
 
-/// How far that destination must move before the walk task is issued again.
-pub const GOTO_REISSUE_M: f32 = 1.5;
+/// How far that destination must move before the walk task is issued again. Every issue plans a new
+/// path and restarts the stride, so a straight walk needs few of them.
+pub fn goto_reissue_m(move_mode: u8) -> f32 {
+    (goto_lead_m(move_mode) * 0.4).max(TASK_MOVE_M)
+}
+
+/// The game's headings are radians, the wire and the Lua API use degrees in 0..360.
+/// [shared.cs:104485 `GET_ENTITY_HEADING(..) * 57.29578f` | build 1794606036 | not verified live]
+pub fn heading_from_game(rad: f32) -> f32 {
+    if rad.is_finite() { rad.to_degrees().rem_euclid(360.0) } else { 0.0 }
+}
+
+/// Back to the game, in -pi..=pi like the literals in its scripts.
+pub fn heading_to_game(deg: f32) -> f32 {
+    if deg.is_finite() { heading_gap_deg(0.0, deg).to_radians() } else { 0.0 }
+}
+
+/// Shortest signed turn from `a` to `b`, in degrees.
+pub fn heading_gap_deg(a: f32, b: f32) -> f32 {
+    (b - a + 180.0).rem_euclid(360.0) - 180.0
+}
+
+/// Unit direction a peer moves in: its velocity, or where it faces when that is too slow to tell.
+pub fn travel_dir(vel: Vec3, heading_deg: f32) -> (f32, f32) {
+    let speed = (vel.x * vel.x + vel.y * vel.y).sqrt();
+    if speed.is_finite() && speed > 0.6 {
+        (vel.x / speed, vel.y / speed)
+    } else {
+        let r = heading_deg.to_radians();
+        (-r.sin(), r.cos())
+    }
+}
+
+/// Stride that lets a replica close a gap by itself. `behind_m` is negative when it is ahead.
+pub fn catch_up_blend(base: f32, behind_m: f32) -> f32 {
+    (base + (behind_m * 0.4).clamp(-0.4, 0.8)).clamp(0.3, 3.0)
+}
+
+/// Animation speed on top of the stride. 1.15 is the value the game's own scripts use.
+/// [0x05DFEEA1.cs:16134 | build 1794606036 | not verified live]
+pub fn catch_up_rate(behind_m: f32) -> f32 {
+    1.0 + (behind_m * 0.1).clamp(0.0, 0.15)
+}
+
+/// Below this a walking replica closes the gap with its legs; above it a push helps.
+pub const PUSH_M: f32 = 1.2;
+
+/// An owned NPC with nothing happening to it goes back to the game after this long.
+pub const NPC_CALM_MS: u64 = 15_000;
+
+pub fn npc_lease_over(now: u64, last_active_ms: u64) -> bool {
+    now.saturating_sub(last_active_ms) >= NPC_CALM_MS
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum SpawnKey {
+    PeerPed(Uuid),
+    PeerVehicle(Uuid),
+    Npc(u64),
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Spawned {
+    /// What was asked for, and what came out of it after a fallback.
+    pub wanted: u64,
+    pub model: u64,
+    /// `[0, 0]` when nothing could be spawned.
+    pub ent: [u64; 2],
+}
+
+/// Spawns handed to the second script fiber, so the frame loop never waits for a model.
+#[derive(Default)]
+pub struct SpawnDesk {
+    in_flight: HashMap<SpawnKey, u64>,
+    ready: HashMap<SpawnKey, (Spawned, u64)>,
+}
+
+const SPAWN_LOST_MS: u64 = 30_000;
+const SPAWN_UNCLAIMED_MS: u64 = 3_000;
+
+impl SpawnDesk {
+    /// True when the caller should queue the job.
+    pub fn request(&mut self, key: SpawnKey, now: u64) -> bool {
+        if self.busy(key, now) || self.ready.contains_key(&key) {
+            return false;
+        }
+        self.in_flight.insert(key, now);
+        true
+    }
+
+    pub fn busy(&self, key: SpawnKey, now: u64) -> bool {
+        self.in_flight.get(&key).is_some_and(|&at| now.saturating_sub(at) < SPAWN_LOST_MS)
+    }
+
+    /// Returns an entity nobody is waiting for, for the caller to delete.
+    #[must_use]
+    pub fn finish(&mut self, key: SpawnKey, got: Spawned, now: u64) -> Option<(SpawnKey, Spawned)> {
+        self.in_flight.remove(&key);
+        self.ready.insert(key, (got, now)).map(|(old, _)| (key, old))
+    }
+
+    pub fn take(&mut self, key: SpawnKey) -> Option<Spawned> {
+        self.ready.remove(&key).map(|(s, _)| s)
+    }
+
+    pub fn holds(&self, ent: [u64; 2]) -> bool {
+        self.ready.values().any(|(s, _)| s.ent == ent)
+    }
+
+    /// What was spawned for a peer or NPC that is gone by now.
+    pub fn unclaimed(&mut self, now: u64) -> Vec<(SpawnKey, Spawned)> {
+        let old: Vec<SpawnKey> = self
+            .ready
+            .iter()
+            .filter(|(_, (_, at))| now.saturating_sub(*at) >= SPAWN_UNCLAIMED_MS)
+            .map(|(k, _)| *k)
+            .collect();
+        old.into_iter().filter_map(|k| self.take(k).map(|s| (k, s))).collect()
+    }
+}
 
 const UDP_GRACE_MS: u64 = 2200;
 const UDP_FIRST_PING_MS: u64 = 5000;
@@ -549,6 +667,11 @@ pub fn vehicle_snap_m(vel: Vec3) -> f32 {
     (5.0 + speed * 0.15).min(14.0)
 }
 
+/// The vehicle rotation travels as the game gives it, in radians.
+fn lerp_angle_rad(a: f32, b: f32, t: f32) -> f32 {
+    lerp_angle_deg(a.to_degrees(), b.to_degrees(), t).to_radians()
+}
+
 fn lerp_angle_deg(a: f32, b: f32, t: f32) -> f32 {
     let mut diff = (b - a) % 360.0;
     if diff > 180.0 {
@@ -626,9 +749,9 @@ impl InterpBuffer {
                 if a.ext.veh_model != 0 && a.ext.veh_model == b.ext.veh_model {
                     ext.veh_pos = a.ext.veh_pos.lerp(b.ext.veh_pos, t);
                     ext.veh_rot = Vec3 {
-                        x: lerp_angle_deg(a.ext.veh_rot.x, b.ext.veh_rot.x, t),
-                        y: lerp_angle_deg(a.ext.veh_rot.y, b.ext.veh_rot.y, t),
-                        z: lerp_angle_deg(a.ext.veh_rot.z, b.ext.veh_rot.z, t),
+                        x: lerp_angle_rad(a.ext.veh_rot.x, b.ext.veh_rot.x, t),
+                        y: lerp_angle_rad(a.ext.veh_rot.y, b.ext.veh_rot.y, t),
+                        z: lerp_angle_rad(a.ext.veh_rot.z, b.ext.veh_rot.z, t),
                     };
                 }
                 return Some(SnapshotSample {
@@ -1214,7 +1337,7 @@ mod tests {
         assert!(w.should_warp(3_301, 8.0, 0.0));
         assert!(w.should_warp(3_302, 0.0, 4.0));
         assert_eq!(goto_lead_m(0), 0.0);
-        assert!(goto_lead_m(1) > GOTO_REISSUE_M && goto_lead_m(3) > goto_lead_m(2));
+        assert!((1..=3).all(|m| goto_lead_m(m) > goto_reissue_m(m)) && goto_lead_m(3) > goto_lead_m(2));
     }
 
     #[test]
@@ -1369,5 +1492,70 @@ mod session_tests {
         let err = server_addr_candidates("nope:1", |_| Err(std::io::Error::other("no such host"))).unwrap_err();
         assert!(err.contains("nope:1") && err.contains("no such host"));
         assert!(server_addr_candidates("empty:1", |_| Ok(vec![])).is_err());
+    }
+
+    #[test]
+    fn game_headings_survive_the_trip_over_the_wire() {
+        for rad in [-3.1f32, -1.5, 0.0, 0.7, 3.1] {
+            let deg = heading_from_game(rad);
+            assert!((0.0..360.0).contains(&deg));
+            assert!((heading_to_game(deg) - rad).abs() < 1e-3, "{rad} -> {deg}");
+        }
+        assert_eq!(heading_from_game(f32::NAN), 0.0);
+        assert!((heading_gap_deg(350.0, 10.0) - 20.0).abs() < 1e-3);
+        assert!((heading_gap_deg(10.0, 350.0) + 20.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn the_walk_goal_lies_where_the_peer_is_going() {
+        // Facing west in the game is +pi/2.
+        let (x, y) = travel_dir(Vec3::default(), heading_from_game(std::f32::consts::FRAC_PI_2));
+        assert!((x + 1.0).abs() < 1e-3 && y.abs() < 1e-3);
+        // Backing off while facing north.
+        let (x, y) = travel_dir(Vec3 { x: 0.0, y: -2.0, z: 0.0 }, 0.0);
+        assert!(x.abs() < 1e-3 && (y + 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_replica_catches_up_and_eases_off() {
+        assert_eq!(catch_up_blend(2.0, 0.0), 2.0);
+        assert!(catch_up_blend(1.0, 1.0) > 1.0 && catch_up_blend(1.0, -1.0) < 1.0);
+        assert_eq!(catch_up_blend(3.0, 9.0), 3.0);
+        assert_eq!(catch_up_rate(-5.0), 1.0);
+        assert!((catch_up_rate(9.0) - 1.15).abs() < 1e-6);
+    }
+
+    #[test]
+    fn vehicle_yaw_takes_the_short_way_past_pi() {
+        let mid = lerp_angle_rad(3.1, -3.1, 0.5);
+        assert!((mid.abs() - std::f32::consts::PI).abs() < 0.01, "{mid}");
+    }
+
+    #[test]
+    fn a_spawn_is_asked_for_once_and_never_leaks() {
+        let mut d = SpawnDesk::default();
+        let k = SpawnKey::Npc(7);
+        let got = Spawned { wanted: 1, model: 1, ent: [5, 6] };
+        assert!(d.request(k, 0));
+        assert!(!d.request(k, 100), "still in flight");
+        assert_eq!(d.finish(k, got, 400), None);
+        assert!(d.holds([5, 6]) && !d.busy(k, 400));
+        assert!(!d.request(k, 401), "waiting to be picked up");
+        assert_eq!(d.take(k), Some(got));
+        assert_eq!(d.take(k), None);
+        assert!(d.request(k, 500));
+        assert_eq!(d.finish(k, got, 900), None);
+        assert!(d.unclaimed(1_000).is_empty());
+        assert_eq!(d.unclaimed(4_000), vec![(k, got)], "its owner left meanwhile");
+        // A job that never answered can be asked for again, and both results are accounted for.
+        assert!(d.request(k, 5_000) && d.request(k, 5_000 + SPAWN_LOST_MS));
+        assert_eq!(d.finish(k, got, 40_000), None);
+        assert_eq!(d.finish(k, got, 40_001), Some((k, got)));
+    }
+
+    #[test]
+    fn a_calm_npc_goes_back_to_the_game() {
+        assert!(!npc_lease_over(10_000, 0));
+        assert!(npc_lease_over(NPC_CALM_MS, 0));
     }
 }
