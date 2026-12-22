@@ -34,12 +34,80 @@ local last_flow_cmd_ms = 0
 local last_jumped_node = ""
 local T = rfo_ui
 local C = T.c
-local last_known_cash = nil
-local last_known_stash = nil
-local last_known_bank = nil
+local MONEY_KINDS = { "cash", "stash", "bank" }
+local MIN_PAYOUT = 20
+local last_money = nil       -- last complete reading: kind -> balance, nil for an unreadable account
+local money_gap_since = nil  -- when an account that used to be readable stopped being so
+local leftover_grant, leftover_since = 0, 0
 
 _G._rfo_expected_cash_grant = _G._rfo_expected_cash_grant or 0
 _G._rfo_expected_bank_grant = _G._rfo_expected_bank_grant or 0
+
+local function reset_money_tracking()
+    last_money, money_gap_since = nil, nil
+    leftover_grant, leftover_since = 0, 0
+    _G._rfo_expected_cash_grant, _G._rfo_expected_bank_grant = 0, 0
+end
+
+-- Income is the net change over wallet, stash and bank, so moving money between them is not income.
+-- A negative reading means unknown. Returns the wallet/stash part and the bank part.
+local function take_earned_money(cur, now)
+    local prev = last_money
+    local same_accounts = prev ~= nil
+    for _, kind in ipairs(MONEY_KINDS) do
+        if cur[kind] and cur[kind] < 0 then cur[kind] = nil end
+        if prev and prev[kind] and not cur[kind] then
+            -- Wait for the account to come back: the comparison then covers the whole gap.
+            money_gap_since = money_gap_since or now
+            if now - money_gap_since < 30000 then
+                return 0, 0
+            end
+            same_accounts = false
+        elseif prev and cur[kind] and not prev[kind] then
+            same_accounts = false
+        end
+    end
+    if not same_accounts then
+        reset_money_tracking()
+        last_money = cur
+        return 0, 0
+    end
+    money_gap_since = nil
+    last_money = cur
+
+    local function delta(kind)
+        return (cur[kind] or 0) - (prev[kind] or 0)
+    end
+    local bank = delta("bank")
+    local net = delta("cash") + delta("stash") + bank
+
+    -- Take out money the server granted (shared rewards, admin grants).
+    local exp_c = _G._rfo_expected_cash_grant or 0
+    local exp_b = _G._rfo_expected_bank_grant or 0
+    local used = math.min(math.max(net, 0), exp_c + exp_b)
+    local used_b = math.min(used, exp_b, math.max(bank, 0))
+    local used_c = math.min(used - used_b, exp_c)
+    used_b = used - used_c
+    exp_c, exp_b = exp_c - used_c, exp_b - used_b
+
+    -- A grant is paid at once. What is still open after 10 s was never paid (full wallet) or was
+    -- spent, and must not swallow later income.
+    local open = exp_c + exp_b
+    if open > leftover_grant or open == 0 then
+        leftover_since = now
+    elseif now - leftover_since > 10000 then
+        exp_c, exp_b, open = 0, 0, 0
+    end
+    leftover_grant = open
+    _G._rfo_expected_cash_grant, _G._rfo_expected_bank_grant = exp_c, exp_b
+
+    local income = net - used
+    if income < MIN_PAYOUT then
+        return 0, 0
+    end
+    local income_b = math.min(income, math.max(bank - used_b, 0))
+    return income - income_b, income_b
+end
 
 local function show_coop_toast(msg)
     T.toast("coop", msg, "warn", 3800)
@@ -161,8 +229,7 @@ rfo.on_net("coop:state", function(payload)
 
     if coop.is_host and not was_host then
         -- Money received while a guest must not be reported as a fresh mission payout.
-        last_known_cash, last_known_stash, last_known_bank = nil, nil, nil
-        _G._rfo_expected_cash_grant, _G._rfo_expected_bank_grant = 0, 0
+        reset_money_tracking()
         show_coop_toast("أنت قائد طور القصة التعاوني — تقدمك ومهامك تُزامن لأصدقائك وتُحفظ في السيرفر")
     elseif (not coop.is_host) and was_host then
         show_coop_toast("تم تفعيل حماية تخزينتك الشخصية ومزامنة القصة مع القائد: " .. coop.leader_name)
@@ -269,55 +336,11 @@ local function poll_and_send_host_state(st, now)
 
     -- Detect genuine Story Mission / Loot money earned by Leader and share with ALL players!
     if money and money.get_cash and money.get_bank then
-        local cur_c = money.get_cash()
-        local cur_s = (money.get_stash and money.get_stash()) or -1
-        local cur_b = money.get_bank()
-
-        local earned_c = 0
-        local earned_b = 0
-
-        if cur_c >= 0 then
-            if last_known_cash ~= nil and cur_c > last_known_cash then
-                local diff = cur_c - last_known_cash
-                local exp = _G._rfo_expected_cash_grant or 0
-                if exp > 0 then
-                    local consume = math.min(diff, exp)
-                    diff = diff - consume
-                    _G._rfo_expected_cash_grant = exp - consume
-                end
-                if diff >= 20 then
-                    earned_c = earned_c + diff
-                end
-            end
-            last_known_cash = cur_c
-        end
-
-        if cur_s >= 0 then
-            if last_known_stash ~= nil and cur_s > last_known_stash then
-                local diff_s = cur_s - last_known_stash
-                if diff_s >= 20 then
-                    earned_c = earned_c + diff_s
-                end
-            end
-            last_known_stash = cur_s
-        end
-
-        if cur_b >= 0 then
-            if last_known_bank ~= nil and cur_b > last_known_bank then
-                local diff_b = cur_b - last_known_bank
-                local exp_b = _G._rfo_expected_bank_grant or 0
-                if exp_b > 0 then
-                    local consume_b = math.min(diff_b, exp_b)
-                    diff_b = diff_b - consume_b
-                    _G._rfo_expected_bank_grant = exp_b - consume_b
-                end
-                if diff_b >= 20 then
-                    earned_b = earned_b + diff_b
-                end
-            end
-            last_known_bank = cur_b
-        end
-
+        local earned_c, earned_b = take_earned_money({
+            cash = money.get_cash(),
+            stash = money.get_stash and money.get_stash() or nil,
+            bank = money.get_bank(),
+        }, now)
         if earned_c > 0 or earned_b > 0 then
             rfo.emit_server("coop:mission_reward", string.format("%d|%d", earned_c, earned_b))
         end

@@ -35,6 +35,8 @@ All client scripts share one Lua state and load in folder-name order. `00_ui_kit
 - `rfo.on_join(function(player_id, player_name) ... end)`
 - `rfo.on_leave(function(player_id, player_name) ... end)`
 - `rfo.on_chat(function(player_name, text) ... end)`
+- `rfo.on_admin_revive(function(player_id) ... end)` *(after the server sent `heal_fix`, `safe_respawn` or `respawn_here`; clients cannot trigger it)*
+- `rfo.kv_get(key)` / `rfo.kv_set(key, value)` *(keys ignore letter case, like the MariaDB table behind them)*
 
 ## Client-Side Lua 5.4 API (`rfo.side == "client"`)
 - **Core / Net (`rfo.*`)**:

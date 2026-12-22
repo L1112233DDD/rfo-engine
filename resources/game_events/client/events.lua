@@ -124,10 +124,12 @@ rfo.on_net("events:downed_ack", function(payload)
     end
 end)
 
--- Server clears downed UI (Admin F8 early revive)
+-- Server clears downed UI (Admin F8 early revive or an admin panel revive action)
 rfo.on_net("events:clear_downed_ui", function(_payload)
     is_downed = false
     ui.set_grayscale(false)
+    -- heal_fix / safe_respawn leave the downed invincibility on; this removes it.
+    game.set_downed(false)
     grace_until_ms = rfo.now_ms() + 1500
 end)
 

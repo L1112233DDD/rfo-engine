@@ -137,7 +137,7 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
     path.with_file_name(name)
 }
 
-fn stage(target: &Path, data: &[u8]) -> Result<PathBuf> {
+pub(crate) fn stage(target: &Path, data: &[u8]) -> Result<PathBuf> {
     let new = sibling(target, ".new");
     let write = || -> std::io::Result<()> {
         let mut file = fs::File::create(&new)?;

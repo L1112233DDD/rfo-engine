@@ -1,7 +1,6 @@
 use crate::db::Database;
-use crate::lua_rt::{
-    DirectSenderMap, LuaRuntime, SyncKvDirty, SyncKvStore, SyncLogQueue, SyncPlayerMap, SyncRoleMap,
-};
+use crate::kv::{fold, SyncKvStore};
+use crate::lua_rt::{DirectSenderMap, LuaRuntime, SyncLogQueue, SyncPlayerMap, SyncRoleMap};
 use rfo_shared::{encode, PlayerState, ServerMsg};
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
@@ -57,7 +56,6 @@ pub struct AdminState {
     pub sync_players: SyncPlayerMap,
     pub lua_logs: SyncLogQueue,
     pub kv_store: SyncKvStore,
-    pub kv_dirty: SyncKvDirty,
     pub direct_txs: DirectSenderMap,
     pub kicked: Arc<Mutex<HashMap<Uuid, String>>>,
     pub teleport_grace: Arc< std::sync::Mutex<HashMap<Uuid, u64>> >,
@@ -193,7 +191,7 @@ impl AdminState {
         {
             let mut omap = self.online.lock().await;
             for (id, p) in omap.iter_mut() {
-                if p.name.eq_ignore_ascii_case(name) {
+                if fold(&p.name) == fold(name) {
                     p.role = clean_role.to_string();
                     if let Ok(mut rcache) = self.role_cache.lock() {
                         rcache.insert(*id, clean_role.to_string());
@@ -226,7 +224,8 @@ impl AdminState {
     }
 
     pub async fn send_player_action(&self, id: Uuid, kind: &str, hash: u64, label: &str) -> bool {
-        if matches!(kind, "safe_respawn" | "respawn_here" | "heal_fix") {
+        let revives = matches!(kind, "safe_respawn" | "respawn_here" | "heal_fix");
+        if revives {
             self.grant_teleport_grace(id, 5000);
         }
         let ok = self
@@ -239,6 +238,10 @@ impl AdminState {
                 },
             )
             .await;
+        if ok && revives {
+            // Otherwise the pending downed timer still teleports the player to the death point.
+            self.lua.on_admin_revive(&id.to_string());
+        }
         if ok {
             self.push_log(format!("[txAdmin] Action {kind} ({label}) -> {id}")).await;
         }
@@ -267,7 +270,6 @@ impl AdminState {
             self.sync_players.clone(),
             self.lua_logs.clone(),
             self.kv_store.clone(),
-            self.kv_dirty.clone(),
             self.teleport_grace.clone(),
             self.player_count.clone(),
         );

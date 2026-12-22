@@ -30,9 +30,51 @@ for node in string.gmatch(state.completed_csv, "(0x[%x]+)") do
     completed_set[node] = true
 end
 
-local prev_active_list = {}
-for node in string.gmatch(state.nodes_csv, "(0x[%x]+)") do
-    prev_active_list[#prev_active_list + 1] = node
+-- A node counts as completed only after the leader's list lacked it this often and this long.
+-- The bridge rescans its list at most every 10 s, so the time must cover one more rescan.
+local MISSING_SYNCS, MISSING_MS = 3, 15000
+
+-- Nodes seen active on the CURRENT leader: node -> { misses, since }. Another leader (or the same one
+-- after a reconnect) is on their own story save, so nothing carries over.
+local tracked = {}
+
+local function set_host(id, name)
+    if host_id ~= id then
+        tracked = {}
+    end
+    host_id = id
+    if name then
+        host_name = name
+    end
+end
+
+-- Returns the nodes that are now confirmed as completed.
+local function track_nodes(list, set)
+    local passed = {}
+    -- An empty list is a failed or not yet finished scan, not proof that every node ended.
+    if #list == 0 then
+        return passed
+    end
+    local now = rfo.now_ms()
+    for _, node in ipairs(list) do
+        tracked[node] = { misses = 0, since = now }
+    end
+    for node, t in pairs(tracked) do
+        if not set[node] then
+            if t.misses == 0 then
+                t.since = now
+            end
+            t.misses = t.misses + 1
+            if t.misses >= MISSING_SYNCS and now - t.since >= MISSING_MS then
+                tracked[node] = nil
+                if not completed_set[node] then
+                    completed_set[node] = true
+                    passed[#passed + 1] = node
+                end
+            end
+        end
+    end
+    return passed
 end
 
 -- Cuts to at most `max` bytes without splitting a UTF-8 sequence (a split one cannot be sent).
@@ -106,16 +148,21 @@ local function send_state_to_all()
     end
 end
 
+-- The leader name saved by older versions can differ in case from the account name.
+local function same_name(a, b)
+    return string.lower(a) == string.lower(b)
+end
+
 local function elect_host_if_needed()
     if host_id and online_names[host_id] then
         return
     end
-    host_id = nil
+    set_host(nil)
     -- 1. Prefer saved host_name if online
     if host_name ~= "" then
         for pid, pname in pairs(online_names) do
-            if pname == host_name then
-                host_id = pid
+            if same_name(pname, host_name) then
+                set_host(pid, pname)
                 return
             end
         end
@@ -123,8 +170,7 @@ local function elect_host_if_needed()
     -- 2. Prefer any online admin
     for pid, pname in pairs(online_names) do
         if rfo.get_role(pid) == "admin" then
-            host_id = pid
-            host_name = pname
+            set_host(pid, pname)
             rfo.kv_set("coop:host_name", host_name)
             rfo.log(string.format("[StoryCoop] Elected admin '%s' as Story Leader", host_name))
             return
@@ -132,8 +178,7 @@ local function elect_host_if_needed()
     end
     -- 3. Fallback to first online player
     for pid, pname in pairs(online_names) do
-        host_id = pid
-        host_name = pname
+        set_host(pid, pname)
         rfo.log(string.format("[StoryCoop] Elected '%s' as temporary Story Leader", host_name))
         return
     end
@@ -142,9 +187,8 @@ end
 rfo.on_join(function(id, name)
     online_names[id] = name
     -- If joining player is admin and current host is non-admin (or saved leader rejoined), promote cleanly
-    if (host_name ~= "" and name == host_name) or (rfo.get_role(id) == "admin" and (not host_id or rfo.get_role(host_id) ~= "admin")) then
-        host_id = id
-        host_name = name
+    if (host_name ~= "" and same_name(name, host_name)) or (rfo.get_role(id) == "admin" and (not host_id or rfo.get_role(host_id) ~= "admin")) then
+        set_host(id, name)
         rfo.kv_set("coop:host_name", host_name)
         rfo.log(string.format("[StoryCoop] Story Leader active: %s", host_name))
     else
@@ -155,7 +199,7 @@ end)
 rfo.on_leave(function(id, name)
     online_names[id] = nil
     if host_id == id then
-        host_id = nil
+        set_host(nil)
         elect_host_if_needed()
         send_state_to_all()
     end
@@ -163,9 +207,8 @@ end)
 
 rfo.on_net("coop:client_ready", function(id, name, _payload)
     online_names[id] = name
-    if (host_name ~= "" and name == host_name) or (rfo.get_role(id) == "admin" and (not host_id or rfo.get_role(host_id) ~= "admin")) then
-        host_id = id
-        host_name = name
+    if (host_name ~= "" and same_name(name, host_name)) or (rfo.get_role(id) == "admin" and (not host_id or rfo.get_role(host_id) ~= "admin")) then
+        set_host(id, name)
         rfo.kv_set("coop:host_name", host_name)
     else
         elect_host_if_needed()
@@ -178,8 +221,7 @@ rfo.on_net("coop:host_sync", function(id, name, payload)
     online_names[id] = name
     if host_id ~= id then
         if rfo.get_role(id) == "admin" and (not host_id or not online_names[host_id]) then
-            host_id = id
-            host_name = name
+            set_host(id, name)
             rfo.kv_set("coop:host_name", host_name)
         else
             return
@@ -204,16 +246,10 @@ rfo.on_net("coop:host_sync", function(id, name, payload)
 
     -- Detect completed story stages: any node previously active on Host that exited cleanly while Host is in-world
     local newly_passed = {}
-    if #prev_active_list > 0 and (math.abs(hx) > 1.0 or math.abs(hy) > 1.0) then
-        for _, old_node in ipairs(prev_active_list) do
-            if not new_set[old_node] and not completed_set[old_node] then
-                completed_set[old_node] = true
-                newly_passed[#newly_passed + 1] = old_node
-            end
-        end
+    if math.abs(hx) > 1.0 or math.abs(hy) > 1.0 then
+        newly_passed = track_nodes(new_list, new_set)
     end
 
-    prev_active_list = new_list
     state.nodes_csv = table.concat(new_list, ",")
     if #new_list > 0 then
         state.primary_node = new_list[1]
@@ -307,8 +343,7 @@ rfo.on_net("coop:claim_or_sync_party", function(id, name, _payload)
         return
     end
     online_names[id] = name
-    host_id = id
-    host_name = name
+    set_host(id, name)
     rfo.kv_set("coop:host_name", host_name)
 
     local hx, hy, hz = state.host_x, state.host_y, state.host_z

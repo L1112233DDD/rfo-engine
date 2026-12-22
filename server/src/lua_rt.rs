@@ -1,3 +1,4 @@
+use crate::kv::SyncKvStore;
 use mlua::{ffi, Function, Lua, LuaOptions, StdLib, Table};
 use rfo_shared::{encode, now_ms, ClientScript, PlayerState, ServerMsg};
 use serde::Deserialize;
@@ -74,8 +75,6 @@ pub type DirectSenderMap = Arc<StdMutex<HashMap<Uuid, mpsc::UnboundedSender<Vec<
 pub type SyncRoleMap = Arc<StdMutex<HashMap<Uuid, String>>>;
 pub type SyncPlayerMap = Arc<StdMutex<HashMap<Uuid, PlayerState>>>;
 pub type SyncLogQueue = Arc<StdMutex<VecDeque<String>>>;
-pub type SyncKvStore = Arc<StdMutex<HashMap<String, String>>>;
-pub type SyncKvDirty = Arc<StdMutex<HashMap<String, String>>>;
 pub type SyncTeleportGrace = Arc<StdMutex<HashMap<Uuid, u64>>>;
 
 #[derive(Clone)]
@@ -95,7 +94,6 @@ impl LuaRuntime {
         players: SyncPlayerMap,
         event_logs: SyncLogQueue,
         kv_store: SyncKvStore,
-        kv_dirty: SyncKvDirty,
         teleport_grace: SyncTeleportGrace,
         player_count: Arc<AtomicUsize>,
     ) -> Self {
@@ -113,7 +111,6 @@ impl LuaRuntime {
             players,
             event_logs,
             kv_store,
-            kv_dirty,
             teleport_grace,
             player_count,
         );
@@ -130,7 +127,6 @@ impl LuaRuntime {
         players: SyncPlayerMap,
         event_logs: SyncLogQueue,
         kv_store: SyncKvStore,
-        kv_dirty: SyncKvDirty,
         teleport_grace: SyncTeleportGrace,
         player_count: Arc<AtomicUsize>,
     ) -> Vec<String> {
@@ -157,7 +153,6 @@ impl LuaRuntime {
             players,
             event_logs,
             kv_store,
-            kv_dirty,
             teleport_grace,
             player_count,
         ) {
@@ -283,6 +278,11 @@ impl LuaRuntime {
         self.call_hook_list("_rfo_chat_hooks", (name, text));
     }
 
+    /// Only the server calls this, after it dispatched a revive action. Clients cannot reach it.
+    pub fn on_admin_revive(&self, id: &str) {
+        self.call_hook_list("_rfo_revive_hooks", id);
+    }
+
     pub fn on_tick(&self, now_ms_val: u64) {
         self.call_hook_list("_rfo_tick_hooks", now_ms_val as i64);
     }
@@ -325,7 +325,6 @@ fn register_server_api(
     players: SyncPlayerMap,
     event_logs: SyncLogQueue,
     kv_store: SyncKvStore,
-    kv_dirty: SyncKvDirty,
     teleport_grace: SyncTeleportGrace,
     player_count: Arc<AtomicUsize>,
 ) -> mlua::Result<()> {
@@ -335,6 +334,7 @@ fn register_server_api(
     globals.set("_rfo_leave_hooks", lua.create_table()?)?;
     globals.set("_rfo_chat_hooks", lua.create_table()?)?;
     globals.set("_rfo_tick_hooks", lua.create_table()?)?;
+    globals.set("_rfo_revive_hooks", lua.create_table()?)?;
 
     let rfo = lua.create_table()?;
     rfo.set("side", "server")?;
@@ -563,6 +563,15 @@ fn register_server_api(
         })?,
     )?;
 
+    rfo.set(
+        "on_admin_revive",
+        lua.create_function(|lua, func: Function| {
+            let list: Table = lua.globals().get("_rfo_revive_hooks")?;
+            list.raw_set(list.raw_len() + 1, func)?;
+            Ok(())
+        })?,
+    )?;
+
     let kv_for_get = kv_store.clone();
     rfo.set(
         "kv_get",
@@ -577,10 +586,7 @@ fn register_server_api(
         lua.create_function(move |_, (key, val): (String, String)| {
             let k: String = key.chars().take(128).collect();
             if let Ok(mut m) = kv_store.lock() {
-                m.insert(k.clone(), val.clone());
-            }
-            if let Ok(mut d) = kv_dirty.lock() {
-                d.insert(k, val);
+                m.set(&k, val);
             }
             Ok(())
         })?,
@@ -623,22 +629,258 @@ mod tests {
     }
 
     fn runtime() -> (LuaRuntime, SyncKvStore, SyncPlayerMap) {
+        let (rt, kv, players, _) = runtime_with_clients();
+        (rt, kv, players)
+    }
+
+    fn runtime_with_clients() -> (LuaRuntime, SyncKvStore, SyncPlayerMap, DirectSenderMap) {
         let (tx, _rx) = broadcast::channel(64);
+        let clients: DirectSenderMap = Default::default();
         let kv: SyncKvStore = Default::default();
         let players: SyncPlayerMap = Default::default();
         let rt = LuaRuntime::load_from_dir(
             &Path::new(env!("CARGO_MANIFEST_DIR")).join("../resources"),
             tx,
-            Default::default(),
+            clients.clone(),
             Default::default(),
             players.clone(),
             Default::default(),
             kv.clone(),
             Default::default(),
             Default::default(),
-            Default::default(),
         );
-        (rt, kv, players)
+        (rt, kv, players, clients)
+    }
+
+    fn set_clock(rt: &LuaRuntime, ms: u64) {
+        exec(&rt.lua.lock().unwrap(), &format!("rfo.now_ms = function() return {ms} end")).unwrap();
+    }
+
+    /// Lua events sent to one client since the last call.
+    fn received(rx: &mut mpsc::UnboundedReceiver<Vec<u8>>) -> Vec<String> {
+        let mut events = Vec::new();
+        while let Ok(buf) = rx.try_recv() {
+            if let Ok(ServerMsg::LuaEvent { event, .. }) = rfo_shared::decode(&buf[4..]) {
+                events.push(event);
+            }
+        }
+        events
+    }
+
+    #[test]
+    fn admin_revive_cancels_the_downed_timer() {
+        let (rt, _, _, clients) = runtime_with_clients();
+        let (id, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut rx = Vec::new();
+        for pid in [id, other] {
+            let (tx, r) = mpsc::unbounded_channel();
+            clients.lock().unwrap().insert(pid, tx);
+            rx.push(r);
+        }
+        let (id, other) = (id.to_string(), other.to_string());
+        set_clock(&rt, 1_000);
+        for (pid, name) in [(&id, "Ali"), (&other, "Omar")] {
+            rt.on_player_join(pid, name);
+            rt.on_net_event(pid, name, "events:player_died", "100|200|5|0x0|0|x");
+        }
+        received(&mut rx[0]);
+
+        rt.on_admin_revive(&id);
+        assert_eq!(received(&mut rx[0]), ["events:clear_downed_ui"]);
+        rt.on_tick(20_000);
+        assert!(received(&mut rx[0]).is_empty(), "timer must not fire after the revive");
+        assert!(received(&mut rx[1]).contains(&"events:respawn_now".to_string()), "others keep their timer");
+
+        // A second death starts a new timer, and a revive of a standing player does nothing.
+        rt.on_admin_revive(&other);
+        assert!(received(&mut rx[1]).is_empty());
+        rt.on_net_event(&id, "Ali", "events:player_died", "100|200|5|0x0|0|x");
+        rt.on_tick(30_000);
+        assert!(received(&mut rx[0]).contains(&"events:respawn_now".to_string()));
+    }
+
+    #[test]
+    fn a_client_cannot_revive_itself() {
+        let (rt, _, _, clients) = runtime_with_clients();
+        let id = Uuid::new_v4();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        clients.lock().unwrap().insert(id, tx);
+        let id = id.to_string();
+        set_clock(&rt, 1_000);
+        rt.on_player_join(&id, "Ali");
+        rt.on_net_event(&id, "Ali", "events:player_died", "100|200|5|0x0|0|x");
+        received(&mut rx);
+        for ev in ["events:admin_revive", "on_admin_revive", "_rfo_revive_hooks", "events:clear_downed_ui"] {
+            rt.on_net_event(&id, "Ali", ev, "");
+        }
+        assert!(received(&mut rx).is_empty());
+        rt.on_tick(20_000);
+        assert_eq!(received(&mut rx), ["events:respawn_now"]);
+    }
+
+    fn sync(rt: &LuaRuntime, at_ms: u64, id: &str, nodes: &str) {
+        set_clock(rt, at_ms);
+        rt.on_net_event(id, id, "coop:host_sync", &format!("{nodes}|obj|12|0|0|0|0|0|0|100|100|5"));
+    }
+
+    fn completed(kv: &SyncKvStore) -> Option<String> {
+        kv.lock().unwrap().get("coop:completed_nodes").cloned()
+    }
+
+    #[test]
+    fn leader_change_does_not_complete_the_old_leaders_nodes() {
+        let (rt, kv, _) = runtime();
+        rt.on_player_join("a", "a");
+        for t in 0..5 {
+            sync(&rt, t * 10_000, "a", "0xAAAA0001,0xAAAA0002");
+        }
+        rt.on_player_join("b", "b");
+        rt.on_player_leave("a", "a");
+        for t in 5..20 {
+            sync(&rt, t * 10_000, "b", "0xBBBB0001");
+        }
+        assert_eq!(completed(&kv), None);
+    }
+
+    #[test]
+    fn node_completes_only_after_a_lasting_absence() {
+        let (rt, kv, _) = runtime();
+        rt.on_player_join("a", "a");
+        sync(&rt, 0, "a", "0xA1,0xA2");
+        // Same cached list sent many times within one rescan period.
+        for t in 1..9 {
+            sync(&rt, t * 1_500, "a", "0xA2");
+        }
+        assert_eq!(completed(&kv), None);
+        // The next scan sees it again; empty scans prove nothing.
+        sync(&rt, 13_500, "a", "0xA1,0xA2");
+        for t in 2..8 {
+            sync(&rt, t * 10_000, "a", "");
+        }
+        assert_eq!(completed(&kv), None);
+
+        for t in [100_000, 108_000] {
+            sync(&rt, t, "a", "0xA2");
+            assert_eq!(completed(&kv), None);
+        }
+        sync(&rt, 116_000, "a", "0xA2");
+        assert_eq!(completed(&kv).as_deref(), Some("0xA1"));
+    }
+
+    #[test]
+    fn balance_is_shared_by_every_spelling_of_a_name() {
+        let (rt, kv, _) = runtime();
+        kv.lock().unwrap().hydrate(vec![("econ:cash:host".into(), "1000".into())]);
+        rt.on_player_join("a", "Host");
+        rt.on_net_event("a", "Host", "coop:mission_reward", "500|0");
+        assert_eq!(kv.lock().unwrap().get("econ:cash:HOST").map(String::as_str), Some("1500"));
+        assert!(kv.lock().unwrap().take_dirty().contains_key("econ:cash:host"), "writes the stored row");
+    }
+
+    /// Runs the real client script against stub game APIs; `poll(cash, stash, bank)` returns the
+    /// `coop:mission_reward` payload it sent, or "".
+    fn coop_client() -> Lua {
+        let lua = sandboxed_lua().unwrap();
+        exec(
+            &lua,
+            r#"
+            local noop = function() return 0 end
+            local stub = setmetatable({}, { __index = function() return noop end })
+            clock, cash, stash, bank, sent, net, tick = 100000, 0, 0, 0, "", {}, nil
+            rfo_ui = setmetatable(
+                { c = {}, size = {}, pad = 0, radar_bottom = 0, clip = function(s) return s end }, { __index = function() return noop end })
+            rfo = {
+                side = "client",
+                now_ms = function() return clock end,
+                is_connected = function() return true end,
+                log = noop,
+                on_net = function(ev, f) net[ev] = f end,
+                on_tick = function(f) tick = f end,
+                emit_server = function(ev, pl) if ev == "coop:mission_reward" then sent = pl end end,
+            }
+            game = { state = function() return { valid = true, x = 9, y = 9, z = 9 } end }
+            input = { is_focused = function() return false end }
+            map = stub
+            money = {
+                get_cash = function() return cash end,
+                get_stash = function() return stash end,
+                get_bank = function() return bank end,
+            }
+            story = {
+                active_nodes = function() return {} end,
+                get_objective = function() return "" end,
+                get_env = function() return { hour = 1, minute = 1, weather = 1 } end,
+            }
+            function poll(c, s, b, ms)
+                cash, stash, bank, sent, clock = c, s, b, "", clock + (ms or 2000)
+                tick()
+                return sent
+            end
+            function expect(want, c, s, b, ms)
+                local got = poll(c, s, b, ms)
+                if got ~= want then
+                    error(string.format("(%d, %d, %d): got '%s', want '%s'", c, s, b, got, want), 2)
+                end
+            end
+            "#,
+        )
+        .unwrap();
+        exec(&lua, include_str!("../../resources/story_coop/client/coop.lua")).unwrap();
+        exec(&lua, r#"net["coop:state"]("1|Host||||||||0|0|0|0")"#).unwrap();
+        lua
+    }
+
+    #[test]
+    fn moving_money_between_accounts_is_not_income() {
+        let script = r#"
+            expect("", 1000, 500, 9000)
+            expect("", 3000, 500, 7000)      -- withdraw
+            expect("", 0, 3500, 7000)        -- wallet to stash
+            expect("", 0, 0, 10500)          -- deposit
+            expect("700|0", 700, 0, 10500)   -- income
+            expect("0|4000", 700, 0, 14500)
+            expect("500|0", 2200, 0, 13500)  -- 500 earned while withdrawing 1000
+            expect("", 100, 0, 13500)        -- spent
+            expect("", 110, 0, 13500)        -- below the minimum
+        "#;
+        exec(&coop_client(), script).unwrap();
+    }
+
+    #[test]
+    fn unknown_balances_never_create_income() {
+        let script = r#"
+            expect("", -1, -1, -1)
+            expect("", 1000, 0, 5000)
+            expect("", 3000, 0, -1)          -- withdrew 2000, bank unreadable
+            expect("", 3000, 0, 3000)
+            expect("", -1, 0, 3000)
+            expect("250|0", 3250, 0, 3000)   -- earned during the gap
+            expect("", 3250, 0, -1)
+            expect("", 9000, 0, -1, 40000)   -- account gone for good: start over
+            expect("100|0", 9100, 0, -1)
+            expect("", 9100, 0, 3000)        -- account appears
+            expect("", 12100, 0, 0)
+        "#;
+        exec(&coop_client(), script).unwrap();
+    }
+
+    #[test]
+    fn granted_money_is_not_reported_as_income() {
+        let script = r#"
+            expect("", 1000, 0, 5000)
+            _rfo_expected_cash_grant = 600
+            expect("", 1600, 0, 5000)
+            assert(_rfo_expected_cash_grant == 0)
+            _rfo_expected_bank_grant = 2000
+            expect("300|0", 1900, 0, 7000)   -- 300 earned next to a bank grant
+            _rfo_expected_cash_grant = 800
+            expect("", 0, 0, 9700)           -- grant deposited together with the wallet
+            _rfo_expected_cash_grant = 50000 -- full wallet: never paid
+            expect("", 0, 0, 9700)
+            expect("", 0, 0, 9700, 12000)
+            expect("0|400", 0, 0, 10100)
+        "#;
+        exec(&coop_client(), script).unwrap();
     }
 
     #[test]

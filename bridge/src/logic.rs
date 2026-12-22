@@ -2,6 +2,7 @@
 
 use rfo_shared::{EntityState, NetPlayer, PeerExtState, Snapshot, Vec3, WorldEnvState, INTERP_DELAY_MS};
 use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
 use uuid::Uuid;
 
 /// Server-clock estimate. `offset = server_time + rtt/2 - local`; the lowest-RTT sample of the window wins.
@@ -671,6 +672,242 @@ pub fn flow_rescan_due(seen_objective: &str, objective: &str, since_scan_ms: u64
     seen_objective != objective && since_scan_ms >= 10_000
 }
 
+/// "No weapon" as the game names it; the wire also uses 0.
+pub const UNARMED: u32 = 0xA271_9263;
+const WEAPON_MIN_GAP_MS: u64 = 150;
+const WEAPON_RETRY_MIN_MS: u64 = 1000;
+const WEAPON_RETRY_MAX_MS: u64 = 30_000;
+
+/// The weapon a replica is known to hold. Only a give that worked counts; a failed one is retried
+/// with a growing gap, because the call can block the script thread for frames.
+#[derive(Default)]
+pub struct WeaponSync {
+    held: u32,
+    /// Handed over by an earlier user: what it holds has to be set once.
+    unknown: bool,
+    last_try: Option<(u32, u64)>,
+    fails: u32,
+}
+
+impl WeaponSync {
+    pub fn holding(weapon: u32) -> Self {
+        Self { held: Self::norm(weapon), ..Self::default() }
+    }
+
+    pub fn unknown() -> Self {
+        Self { unknown: true, ..Self::default() }
+    }
+
+    fn norm(weapon: u32) -> u32 {
+        if weapon == UNARMED { 0 } else { weapon }
+    }
+
+    pub fn due(&self, now: u64, wanted: u32) -> bool {
+        let wanted = Self::norm(wanted);
+        if !self.unknown && self.held == wanted {
+            return false;
+        }
+        let Some((tried, at)) = self.last_try else { return true };
+        let gap = if tried == wanted && self.fails > 0 {
+            (WEAPON_RETRY_MIN_MS << (self.fails - 1).min(5)).min(WEAPON_RETRY_MAX_MS)
+        } else {
+            WEAPON_MIN_GAP_MS
+        };
+        now.saturating_sub(at) >= gap
+    }
+
+    pub fn record(&mut self, now: u64, wanted: u32, ok: bool) {
+        let wanted = Self::norm(wanted);
+        let same = self.last_try.is_some_and(|(w, _)| w == wanted);
+        self.last_try = Some((wanted, now));
+        if ok {
+            self.held = wanted;
+            self.unknown = false;
+            self.fails = 0;
+        } else {
+            // The old weapon may be gone from the hand by now.
+            self.unknown = true;
+            self.fails = if same { self.fails.saturating_add(1) } else { 1 };
+        }
+    }
+}
+
+/// What has been applied to one replica ped. Replaced as a whole when the ped is.
+pub struct ReplicaPed {
+    pub seated_car: [u64; 2],
+    pub in_veh_seat: i8,
+    pub weapon: WeaponSync,
+    pub last_task_ms: u64,
+    pub last_bullet_ms: u64,
+    pub last_move_mode: u8,
+    pub was_jumping: bool,
+    pub was_downed: bool,
+    pub was_in_scenario: bool,
+    pub was_melee: bool,
+    pub pvp_applied: Option<bool>,
+    pub health: ReadyGate,
+    pub move_task: TaskThrottle,
+    pub warp: WarpGate,
+}
+
+impl Default for ReplicaPed {
+    fn default() -> Self {
+        Self {
+            seated_car: [0, 0],
+            in_veh_seat: -128,
+            weapon: WeaponSync::default(),
+            last_task_ms: 0,
+            last_bullet_ms: 0,
+            last_move_mode: 0,
+            was_jumping: false,
+            was_downed: false,
+            was_in_scenario: false,
+            was_melee: false,
+            pvp_applied: None,
+            health: ReadyGate::default(),
+            move_task: TaskThrottle::default(),
+            warp: WarpGate::default(),
+        }
+    }
+}
+
+const HIT_REPORT_MS: u64 = 100;
+/// Least damage one report carries: melee hits often cost the local copy no health.
+const HIT_MIN_DAMAGE: f32 = 24.0;
+const HIT_KILL_MIN: f32 = 40.0;
+
+/// The local player's hits on someone else's NPC, summed between reports.
+#[derive(Default)]
+pub struct HitAccumulator {
+    /// Damage and the weapon of the latest hit.
+    pending: Option<(f32, u32)>,
+    last_report: Option<u64>,
+}
+
+impl HitAccumulator {
+    /// `lost_hp` is what the ped lost since its health was last written. `killed` carries the
+    /// server-side health when the hit killed the local copy: the whole of it, earlier hits included.
+    pub fn add(&mut self, lost_hp: i32, killed: Option<f32>, weapon: u32) {
+        let before = self.pending.map_or(0.0, |p| p.0);
+        let sum = before + lost_hp.max(0) as f32;
+        let damage = killed.map_or(sum, |hp| hp.max(HIT_KILL_MIN));
+        self.pending = Some((damage, weapon));
+    }
+
+    fn unreported(&self) -> Option<(f32, u32)> {
+        self.pending.map(|(d, w)| (d.max(HIT_MIN_DAMAGE), w))
+    }
+
+    /// Server health less the hits it does not know about; 0 only when those are lethal.
+    pub fn predicted_hp(&self, server_hp: f32) -> i32 {
+        match self.unreported() {
+            Some((d, _)) => (server_hp - d).max(0.0).round() as i32,
+            None => (server_hp.round() as i32).max(1),
+        }
+    }
+
+    /// Call every frame: the summed damage once a report is allowed.
+    pub fn flush(&mut self, now: u64) -> Option<(f32, u32)> {
+        if self.last_report.is_some_and(|t| now.saturating_sub(t) < HIT_REPORT_MS) {
+            return None;
+        }
+        let out = self.unreported()?;
+        self.pending = None;
+        self.last_report = Some(now);
+        Some(out)
+    }
+
+    pub fn clear(&mut self) {
+        self.pending = None;
+    }
+}
+
+const STALE_STATE_MS: u64 = 250;
+
+/// The network thread keeps sending while the script thread is stalled or the game is paused:
+/// an old sample keeps its position but no longer claims to be moving.
+pub fn hold_if_stale(ext: &mut PeerExtState, age_ms: Option<u64>) {
+    if age_ms.map_or(true, |a| a > STALE_STATE_MS) {
+        ext.vel = Vec3::default();
+        ext.veh_speed = 0.0;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReviveCleanup {
+    pub clear_downed: bool,
+    pub clear_invincible: bool,
+}
+
+/// What the downed state switched on and a revive has to switch off. God mode keeps its invincibility.
+pub fn revive_cleanup(was_downed: bool, god_mode: bool) -> ReviveCleanup {
+    ReviveCleanup { clear_downed: was_downed, clear_invincible: was_downed && !god_mode }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalCar {
+    OnFoot,
+    In([u64; 2]),
+    /// No ped right now, or the game did not answer.
+    Unknown,
+}
+
+pub fn may_remove_car(car: [u64; 2], local: LocalCar) -> bool {
+    match local {
+        LocalCar::OnFoot => true,
+        LocalCar::In(c) => c != car,
+        LocalCar::Unknown => false,
+    }
+}
+
+/// Released cars, with their model, that wait for the local player to get out.
+#[derive(Default)]
+pub struct HeldCars {
+    cars: Vec<(u64, [u64; 2])>,
+}
+
+impl HeldCars {
+    pub fn hold(&mut self, model: u64, car: [u64; 2]) {
+        if !self.cars.iter().any(|(_, c)| *c == car) {
+            self.cars.push((model, car));
+        }
+    }
+
+    /// Removes and returns every car that may be deleted now.
+    pub fn take_free(&mut self, local: LocalCar) -> Vec<(u64, [u64; 2])> {
+        let (free, held) = self.cars.drain(..).partition(|(_, c)| may_remove_car(*c, local));
+        self.cars = held;
+        free
+    }
+
+    pub fn len(&self) -> usize {
+        self.cars.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cars.is_empty()
+    }
+}
+
+/// Addresses to try for `server_addr`, IPv4 first. Never substitutes another host.
+pub fn server_addr_candidates(
+    raw: &str,
+    resolve: impl FnOnce(&str) -> std::io::Result<Vec<SocketAddr>>,
+) -> Result<Vec<SocketAddr>, String> {
+    let raw = raw.trim();
+    if let Ok(a) = raw.parse() {
+        return Ok(vec![a]);
+    }
+    let mut found =
+        resolve(raw).map_err(|e| format!("server_addr '{raw}' could not be resolved (expected host:port): {e}"))?;
+    if found.is_empty() {
+        return Err(format!("server_addr '{raw}' resolved to no address"));
+    }
+    found.sort_by_key(|a| a.is_ipv6());
+    found.dedup();
+    Ok(found)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -998,5 +1235,139 @@ mod flow_tests {
         assert!(!flow_rescan_due("", "", 600_000));
         assert!(!flow_rescan_due("a", "b", 9_999));
         assert!(flow_rescan_due("a", "b", 10_000));
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    #[test]
+    fn new_replica_ped_inherits_nothing() {
+        let mut p = ReplicaPed::default();
+        p.weapon.record(0, 0x5875_B5DC, true);
+        (p.was_downed, p.was_in_scenario, p.was_melee, p.in_veh_seat) = (true, true, true, 0);
+        assert!(!p.weapon.due(60_000, 0x5875_B5DC));
+        p = ReplicaPed::default();
+        assert!(p.weapon.due(60_000, 0x5875_B5DC));
+        assert!(!p.was_downed && !p.was_in_scenario && !p.was_melee);
+        assert_eq!(p.in_veh_seat, -128);
+    }
+
+    #[test]
+    fn failed_weapon_is_retried_but_not_every_frame() {
+        let mut w = WeaponSync::default();
+        assert!(!w.due(0, 0) && !w.due(0, UNARMED));
+        assert!(w.due(0, 7));
+        w.record(0, 7, false);
+        assert!(!w.due(16, 7));
+        assert!(w.due(1_000, 7));
+        w.record(1_000, 7, false);
+        assert!(!w.due(2_500, 7));
+        assert!(w.due(3_000, 7));
+        // Another weapon does not wait for the backoff of the first.
+        assert!(w.due(1_200, 8));
+        w.record(3_000, 7, true);
+        assert!(!w.due(900_000, 7));
+        // Even a permanent failure ends up at a bounded, slow rate.
+        for i in 0..40 {
+            w.record(1_000_000 + i, 9, false);
+        }
+        assert!(!w.due(1_020_000, 9));
+        assert!(w.due(1_030_100, 9));
+        // A pooled ped may still hold something: disarm it once.
+        assert!(WeaponSync::unknown().due(0, 0));
+    }
+
+    #[test]
+    fn rapid_hits_are_summed_and_reported_once() {
+        let mut h = HitAccumulator::default();
+        h.add(30, None, 1);
+        assert_eq!(h.predicted_hp(200.0), 170);
+        assert_eq!(h.flush(1_000), Some((30.0, 1)));
+        assert_eq!(h.flush(1_016), None);
+        h.add(30, None, 1);
+        assert_eq!(h.flush(1_032), None);
+        h.add(35, None, 1);
+        assert_eq!(h.flush(1_064), None);
+        // Server confirmed the first report; the two unsent hits stay visible.
+        assert_eq!(h.predicted_hp(170.0), 105);
+        // Goes out without another hit, and only once.
+        assert_eq!(h.flush(1_100), Some((65.0, 1)));
+        assert_eq!(h.flush(1_300), None);
+        assert_eq!(h.predicted_hp(105.0), 105);
+    }
+
+    #[test]
+    fn hit_floor_applies_per_report_and_a_kill_counts_whole_health_once() {
+        let mut h = HitAccumulator::default();
+        for _ in 0..6 {
+            h.add(0, None, 0);
+        }
+        assert_eq!(h.flush(1_000), Some((24.0, 0)));
+        h.add(50, None, 1);
+        h.add(50, Some(100.0), 1);
+        assert_eq!(h.predicted_hp(100.0), 0);
+        assert_eq!(h.flush(1_100), Some((100.0, 1)));
+        h.add(50, None, 1);
+        h.clear();
+        assert_eq!(h.flush(2_000), None);
+    }
+
+    #[test]
+    fn stale_state_stops_moving_where_it_was() {
+        let moving = PeerExtState {
+            vel: Vec3 { x: 30.0, y: 0.0, z: 0.0 },
+            veh_speed: 30.0,
+            veh_pos: Vec3 { x: 5.0, y: 6.0, z: 7.0 },
+            ..Default::default()
+        };
+        let mut e = moving.clone();
+        hold_if_stale(&mut e, Some(250));
+        assert_eq!((e.vel, e.veh_speed), (moving.vel, 30.0));
+        for age in [Some(251), None] {
+            let mut e = moving.clone();
+            hold_if_stale(&mut e, age);
+            assert_eq!((e.vel, e.veh_speed), (Vec3::default(), 0.0));
+            assert_eq!(e.veh_pos, moving.veh_pos);
+        }
+    }
+
+    #[test]
+    fn revive_undoes_the_downed_state_but_not_god_mode() {
+        assert_eq!(revive_cleanup(true, false), ReviveCleanup { clear_downed: true, clear_invincible: true });
+        assert_eq!(revive_cleanup(true, true), ReviveCleanup { clear_downed: true, clear_invincible: false });
+        assert_eq!(revive_cleanup(false, false), ReviveCleanup { clear_downed: false, clear_invincible: false });
+    }
+
+    #[test]
+    fn occupied_car_is_kept_until_the_player_is_out() {
+        let (car, other) = ([1, 2], [3, 4]);
+        assert!(!may_remove_car(car, LocalCar::In(car)));
+        let mut h = HeldCars::default();
+        h.hold(9, car);
+        h.hold(9, car);
+        assert_eq!(h.len(), 1);
+        assert!(h.take_free(LocalCar::In(car)).is_empty());
+        assert!(h.take_free(LocalCar::Unknown).is_empty());
+        h.hold(8, other);
+        assert_eq!(h.take_free(LocalCar::In(car)), vec![(8, other)]);
+        assert_eq!(h.take_free(LocalCar::OnFoot), vec![(9, car)]);
+        assert!(h.is_empty());
+    }
+
+    #[test]
+    fn hostname_is_resolved_and_never_becomes_localhost() {
+        let v4: SocketAddr = "203.0.113.5:30120".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::5]:30120".parse().unwrap();
+        let ok = server_addr_candidates(" play.example.com:30120 ", |h| {
+            assert_eq!(h, "play.example.com:30120");
+            Ok(vec![v6, v4])
+        });
+        assert_eq!(ok, Ok(vec![v4, v6]));
+        assert_eq!(server_addr_candidates("203.0.113.5:30120", |_| panic!("literal")), Ok(vec![v4]));
+        let err = server_addr_candidates("nope:1", |_| Err(std::io::Error::other("no such host"))).unwrap_err();
+        assert!(err.contains("nope:1") && err.contains("no such host"));
+        assert!(server_addr_candidates("empty:1", |_| Ok(vec![])).is_err());
     }
 }

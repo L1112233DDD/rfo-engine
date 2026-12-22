@@ -787,8 +787,8 @@ impl RfoApp {
                     }
                 }
                 if ui.button("Reset to extracted defaults").clicked() {
-                    self.ui.config = RfoConfig::default();
-                    self.log("[rfo] config reset to extracted defaults");
+                    self.ui.config = reset_config(&self.ui.config);
+                    self.log("[rfo] paths and options reset to extracted defaults (name, token and server kept)");
                 }
             });
         });
@@ -1020,12 +1020,27 @@ fn load_config(path: &Path) -> Result<RfoConfig> {
     Ok(cfg)
 }
 
+/// The token proves ownership of the player name on the server, so losing it locks the player out.
+fn reset_config(current: &RfoConfig) -> RfoConfig {
+    RfoConfig {
+        player_name: current.player_name.clone(),
+        player_token: current.player_token.clone(),
+        server_addr: current.server_addr.clone(),
+        ..RfoConfig::default()
+    }
+}
+
+/// Writes a sibling file and renames it over `path`, so a crash never leaves a cut-off rfo.toml.
 fn save_config(path: &Path, cfg: &RfoConfig) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).ok();
     }
     let text = toml::to_string_pretty(cfg).context("serialize toml")?;
-    fs::write(path, text).with_context(|| format!("write {}", path.display()))?;
+    let new = update::stage(path, text.as_bytes())?;
+    if let Err(e) = fs::rename(&new, path) {
+        let _ = fs::remove_file(&new);
+        return Err(e).with_context(|| format!("write {}", path.display()));
+    }
     Ok(())
 }
 
@@ -1230,4 +1245,48 @@ fn main() -> eframe::Result<()> {
             Box::new(RfoApp::new(cc))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> RfoConfig {
+        RfoConfig {
+            player_name: "Ali".into(),
+            player_token: "tok-123".into(),
+            server_addr: "203.0.113.7:30120".into(),
+            game_root: "X:\\Custom".into(),
+            extra_dlls: vec!["custom.dll".into()],
+            ..RfoConfig::default()
+        }
+    }
+
+    #[test]
+    fn reset_keeps_identity_and_server() {
+        let reset = reset_config(&config());
+        assert_eq!(reset.player_name, "Ali");
+        assert_eq!(reset.player_token, "tok-123");
+        assert_eq!(reset.server_addr, "203.0.113.7:30120");
+        assert_eq!(reset.game_root, RfoConfig::default().game_root);
+        assert_eq!(reset.extra_dlls, RfoConfig::default().extra_dlls);
+    }
+
+    #[test]
+    fn save_replaces_the_file_and_a_failed_save_keeps_the_old_one() {
+        let dir = std::env::temp_dir().join(format!("rfo-config-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("rfo.toml");
+        let names = || -> Vec<_> { fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect() };
+        save_config(&path, &RfoConfig::default()).unwrap();
+        save_config(&path, &config()).unwrap();
+        assert_eq!(load_config(&path).unwrap().player_token, "tok-123");
+        assert_eq!(names(), ["rfo.toml"]);
+
+        // The staging name is taken by a folder, so the write cannot start.
+        fs::create_dir(dir.join("rfo.toml.new")).unwrap();
+        assert!(save_config(&path, &reset_config(&RfoConfig::default())).is_err());
+        assert_eq!(load_config(&path).unwrap().player_token, "tok-123");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

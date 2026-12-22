@@ -226,17 +226,32 @@ rfo.on_net("events:player_died", function(player_id, player_name, payload)
     rfo.emit_all_clients("events:killfeed", string.format("%s downed (%s) • 5s", player_name, cause_label))
 end)
 
+local function cancel_downed(player_id)
+    local p = pstate[player_id]
+    if not p or not p.downed then
+        return false
+    end
+    p.downed = false
+    p.respawn_at = 0
+    rfo.emit_client(player_id, "events:clear_downed_ui", "")
+    return true
+end
+
+-- The server sent heal_fix / safe_respawn / respawn_here to this player. Not a net event: clients cannot trigger it.
+rfo.on_admin_revive(function(player_id)
+    if cancel_downed(player_id) then
+        rfo.log(string.format("[Event:AdminRevive] %s revived by admin action, respawn timer cancelled", pstate[player_id].name))
+    end
+end)
+
 -- 3. Admin Early Revive Override via F8
 rfo.on_net("events:admin_revive", function(player_id, player_name, _payload)
     if rfo.get_role(player_id) ~= "admin" then
         return
     end
-    local p = ensure_player(player_id, player_name)
-    if p.downed then
-        p.downed = false
-        p.respawn_at = 0
+    ensure_player(player_id, player_name)
+    if cancel_downed(player_id) then
         rfo.log(string.format("[Event:AdminRevive] Admin %s force-revived early", player_name))
-        rfo.emit_client(player_id, "events:clear_downed_ui", "")
     end
 end)
 

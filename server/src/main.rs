@@ -1,6 +1,7 @@
 ﻿mod admin;
 mod db;
 mod guard;
+mod kv;
 mod lua_rt;
 mod web;
 
@@ -8,10 +9,8 @@ use admin::{AdminPlayer, AdminState};
 use anyhow::{Context, Result};
 use db::Database;
 use guard::{is_valid_scalar, is_valid_vec3, is_valid_velocity, MoveBudget};
-use lua_rt::{
-    DirectSenderMap, LuaRuntime, SyncKvDirty, SyncKvStore, SyncLogQueue, SyncPlayerMap,
-    SyncRoleMap, SyncTeleportGrace,
-};
+use kv::SyncKvStore;
+use lua_rt::{DirectSenderMap, LuaRuntime, SyncLogQueue, SyncPlayerMap, SyncRoleMap, SyncTeleportGrace};
 use rfo_shared::{
     decode, decode_udp_client, encode, encode_udp_pong, encode_udp_snapshot_chunks, now_ms,
     parse_addr, ClientMsg, EntityState, InputCmd, NetPlayer, PeerExtState, PlayerState,
@@ -27,7 +26,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{broadcast, mpsc, Mutex, Semaphore};
+use tokio::sync::{broadcast, mpsc, watch, Mutex, Semaphore};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
@@ -128,6 +127,105 @@ struct World {
 }
 type SharedWorld = Arc<Mutex<World>>;
 
+async fn restore_world_env(kv_store: &SyncKvStore, world: &SharedWorld) {
+    let saved = kv_store.lock().ok().and_then(|kv| parse_persisted_world_env(kv.get("world:env")?));
+    if let Some(env) = saved {
+        world.lock().await.world_env = env;
+        info!(
+            "Restored persisted world_env from MariaDB: {:02}:{:02} weather=0x{:X}",
+            env.hour, env.minute, env.weather
+        );
+    }
+}
+
+/// The database was down at startup. Logins stay refused until the saved state is installed and
+/// the resources that read it while loading have been reloaded.
+async fn load_kv_late(admin: &AdminState, world: &SharedWorld) -> Result<()> {
+    let rows = admin.db.retry_load_kv().await?;
+    let count = rows.len();
+    if let Ok(mut kv) = admin.kv_store.lock() {
+        kv.hydrate(rows);
+    }
+    restore_world_env(&admin.kv_store, world).await;
+    admin.reload_lua().await;
+    admin.db.mark_kv_loaded();
+    info!("MariaDB is back: loaded {count} kv row(s), logins are open");
+    Ok(())
+}
+
+async fn flush_kv(admin: &AdminState) -> usize {
+    kv::flush(&admin.kv_store, |k, v| {
+        let db = &admin.db;
+        async move { db.save_kv(&k, &v).await }
+    })
+    .await
+}
+
+const KV_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
+const KV_RETRY_MAX: Duration = Duration::from_secs(15);
+const KV_SHUTDOWN_DEADLINE: Duration = Duration::from_secs(15);
+
+/// The only task that writes `kv_store`. Once `stop` is set it makes a last attempt to save everything.
+async fn run_kv_writer(admin: AdminState, world: SharedWorld, mut stop: watch::Receiver<bool>) {
+    let mut delay = KV_FLUSH_INTERVAL;
+    while !*stop.borrow() {
+        let ok = if admin.db.kv_loaded() {
+            flush_kv(&admin).await == 0
+        } else {
+            match load_kv_late(&admin, &world).await {
+                Ok(()) => true,
+                Err(e) => {
+                    warn!("MariaDB kv_store load failed: {e:#}; logins stay refused, retrying");
+                    false
+                }
+            }
+        };
+        delay = if ok { KV_FLUSH_INTERVAL } else { (delay * 2).clamp(Duration::from_secs(1), KV_RETRY_MAX) };
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            changed = stop.changed() => if changed.is_err() { break },
+        }
+    }
+
+    let deadline = Instant::now() + KV_SHUTDOWN_DEADLINE;
+    while admin.db.kv_loaded() && flush_kv(&admin).await > 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let left = admin.kv_store.lock().map(|kv| kv.dirty_len()).unwrap_or(0);
+    if left > 0 {
+        error!("shutdown: {left} kv write(s) could not be saved to MariaDB");
+    }
+}
+
+#[cfg(unix)]
+async fn shutdown_signal() {
+    use tokio::signal::unix::{signal, SignalKind};
+    match signal(SignalKind::terminate()) {
+        Ok(mut term) => {
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = ctrl_c() => {}
+            }
+        }
+        Err(e) => {
+            warn!("cannot listen for SIGTERM: {e}");
+            ctrl_c().await;
+        }
+    }
+}
+
+#[cfg(not(unix))]
+async fn shutdown_signal() {
+    ctrl_c().await;
+}
+
+async fn ctrl_c() {
+    if let Err(e) = tokio::signal::ctrl_c().await {
+        warn!("cannot listen for Ctrl+C: {e}");
+        std::future::pending::<()>().await;
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -150,20 +248,21 @@ async fn main() -> Result<()> {
     let (tx_snap, _rx_snap) = broadcast::channel::<Vec<u8>>(512);
 
     let db = Database::connect_from_env().await;
-    let initial_kv = db.load_all_kv().await;
-    if let Some(saved_env) = initial_kv.get("world:env").and_then(|s| parse_persisted_world_env(s)) {
-        world.lock().await.world_env = saved_env;
-        info!(
-            "Restored persisted world_env from MariaDB: {:02}:{:02} weather=0x{:X}",
-            saved_env.hour, saved_env.minute, saved_env.weather
-        );
+    let kv_store = SyncKvStore::default();
+    match db.load_all_kv().await {
+        Ok(rows) => {
+            if let Ok(mut kv) = kv_store.lock() {
+                kv.hydrate(rows);
+            }
+            db.mark_kv_loaded();
+            restore_world_env(&kv_store, &world).await;
+        }
+        Err(e) => warn!("MariaDB kv_store load failed: {e:#}; logins are refused until it succeeds"),
     }
     let role_cache: SyncRoleMap = Arc::new(StdMutex::new(HashMap::new()));
     let direct_txs: DirectSenderMap = Arc::new(StdMutex::new(HashMap::new()));
     let sync_players: SyncPlayerMap = Arc::new(StdMutex::new(HashMap::new()));
     let lua_logs: SyncLogQueue = Arc::new(StdMutex::new(VecDeque::with_capacity(128)));
-    let kv_store: SyncKvStore = Arc::new(StdMutex::new(initial_kv));
-    let kv_dirty: SyncKvDirty = Arc::new(StdMutex::new(HashMap::new()));
     let teleport_grace: SyncTeleportGrace = Arc::new(StdMutex::new(HashMap::new()));
     let lua = LuaRuntime::load_from_dir(
         Path::new("resources"),
@@ -173,7 +272,6 @@ async fn main() -> Result<()> {
         sync_players.clone(),
         lua_logs.clone(),
         kv_store.clone(),
-        kv_dirty.clone(),
         teleport_grace.clone(),
         player_count.clone(),
     );
@@ -192,7 +290,6 @@ async fn main() -> Result<()> {
         sync_players,
         lua_logs,
         kv_store,
-        kv_dirty,
         direct_txs,
         kicked: Arc::new(Mutex::new(HashMap::new())),
         teleport_grace,
@@ -250,16 +347,11 @@ async fn main() -> Result<()> {
             for line in pending_logs {
                 admin_lua_tick.push_log(line).await;
             }
-            let dirty_kvs: Vec<(String, String)> = admin_lua_tick
-                .kv_dirty
-                .lock()
-                .map(|mut d| d.drain().collect())
-                .unwrap_or_default();
-            for (k, v) in dirty_kvs {
-                admin_lua_tick.db.save_kv(&k, &v).await;
-            }
         }
     });
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let kv_writer = tokio::spawn(run_kv_writer(admin.clone(), world.clone(), stop_rx));
 
     let peers_reap = peers.clone();
     let admin_reap = admin.clone();
@@ -273,8 +365,13 @@ async fn main() -> Result<()> {
     });
 
     let conn_limiter = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let mut shutdown = std::pin::pin!(shutdown_signal());
     loop {
-        let (socket, peer_addr) = match listener.accept().await {
+        let accepted = tokio::select! {
+            r = listener.accept() => r,
+            _ = &mut shutdown => break,
+        };
+        let (socket, peer_addr) = match accepted {
             Ok(v) => v,
             Err(e) => {
                 error!("accept: {e}");
@@ -300,6 +397,13 @@ async fn main() -> Result<()> {
             }
         });
     }
+
+    info!("shutting down, saving pending state");
+    let _ = stop_tx.send(true);
+    if let Err(e) = kv_writer.await {
+        error!("kv writer failed: {e}");
+    }
+    Ok(())
 }
 
 async fn run_udp_server(
@@ -700,8 +804,9 @@ async fn handle_client(
         anyhow::bail!("banned player {name}");
     }
 
-    let role = match admin.db.authenticate_and_get_role(&name, &client_token, &ip_str).await {
-        Ok(r) => r,
+    // From here on `name` is the stored spelling: Lua keys saved state by it.
+    let (name, role) = match admin.db.authenticate(&name, &client_token, &ip_str).await {
+        Ok(p) => (sanitize_name(&p.name), p.role),
         Err(deny_reason) => {
             admin
                 .push_log(format!("[auth-block] Rejected '{name}' from {ip_str}: {deny_reason}"))
@@ -731,7 +836,7 @@ async fn handle_client(
     let mut ghost_to_kick: Option<Uuid> = None;
     {
         let mut map = peers.lock().await;
-        if let Some(existing) = map.values().find(|p| p.name.eq_ignore_ascii_case(&name)) {
+        if let Some(existing) = map.values().find(|p| kv::fold(&p.name) == kv::fold(&name)) {
             let same_owner = existing.addr.ip() == addr.ip()
                 || (!client_token.is_empty()
                     && !existing.auth_token.is_empty()
@@ -1187,10 +1292,7 @@ async fn apply_peer_state(
                 }
                 if let Some(val) = persist_str {
                     if let Ok(mut kvs) = admin.kv_store.lock() {
-                        kvs.insert("world:env".into(), val.clone());
-                    }
-                    if let Ok(mut kvd) = admin.kv_dirty.lock() {
-                        kvd.insert("world:env".into(), val);
+                        kvs.set("world:env", val);
                     }
                 }
             }

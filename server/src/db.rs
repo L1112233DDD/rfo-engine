@@ -1,4 +1,5 @@
 use crate::admin::constant_time_eq;
+use crate::kv::SaveError;
 use anyhow::Result;
 use serde::Serialize;
 use sqlx::mysql::MySqlPoolOptions;
@@ -18,7 +19,8 @@ pub struct Database {
     pool: Option<MySqlPool>,
     /// RFO_DB_URL was set: ban and auth checks must fail closed.
     configured: bool,
-    /// kv_store was read successfully; otherwise writing would clobber saved state.
+    /// kv_store was read and installed; before that, logins are refused and nothing is written,
+    /// so state built without the saved values can never replace them.
     kv_loaded: Arc<AtomicBool>,
     /// (name, player_token) pairs from RFO_ADMIN_CLAIM.
     owner_claims: Arc<Vec<(String, String)>>,
@@ -68,6 +70,15 @@ fn decide_auth(
         Err(NAME_TAKEN)
     }
 }
+
+#[derive(Debug, PartialEq)]
+pub struct AuthedPlayer {
+    /// The spelling stored in `players`, whatever case the client typed.
+    pub name: String,
+    pub role: String,
+}
+
+const DB_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Serialize)]
 pub struct DbPlayerRow {
@@ -211,40 +222,47 @@ impl Database {
             .unwrap_or_else(|| "player".into())
     }
 
-    pub async fn authenticate_and_get_role(
+    pub async fn authenticate(
         &self,
         name: &str,
         client_token: &str,
         ip: &str,
-    ) -> std::result::Result<String, String> {
-        let Some(pool) = &self.pool else {
-            return if self.configured { Err(DB_UNAVAILABLE.into()) } else { Ok("player".into()) };
+    ) -> std::result::Result<AuthedPlayer, String> {
+        if !self.configured {
+            return Ok(AuthedPlayer { name: name.into(), role: "player".into() });
+        }
+        let Some(pool) = self.pool.as_ref().filter(|_| self.kv_loaded()) else {
+            return Err(DB_UNAVAILABLE.into());
         };
         let fail = |e: sqlx::Error| {
             warn!("MariaDB auth error: {e}");
             DB_UNAVAILABLE.to_string()
         };
         let clean_tok = clean_token(client_token);
-        let row_opt = sqlx::query("SELECT role, auth_token, last_ip FROM players WHERE name = ? LIMIT 1")
-            .bind(name)
-            .fetch_optional(pool)
-            .await
-            .map_err(fail)?;
-
-        let Some(row) = row_opt else {
-            sqlx::query(
-                "INSERT INTO players (name, last_ip, role, auth_token, joins) VALUES (?, ?, 'player', ?, 0)
-                 ON DUPLICATE KEY UPDATE last_ip = VALUES(last_ip)",
-            )
-            .bind(name)
-            .bind(ip)
-            .bind(&clean_tok)
-            .execute(pool)
-            .await
-            .map_err(fail)?;
-            return Ok("player".into());
+        let select = || {
+            sqlx::query("SELECT name, role, auth_token, last_ip FROM players WHERE name = ? LIMIT 1")
+                .bind(name)
+                .fetch_optional(pool)
+        };
+        let row = match select().await.map_err(fail)? {
+            Some(row) => row,
+            None => {
+                sqlx::query(
+                    "INSERT INTO players (name, last_ip, role, auth_token, joins) VALUES (?, ?, 'player', ?, 0)
+                     ON DUPLICATE KEY UPDATE id = id",
+                )
+                .bind(name)
+                .bind(ip)
+                .bind(&clean_tok)
+                .execute(pool)
+                .await
+                .map_err(fail)?;
+                // Read back: another spelling of the same name may have been inserted first.
+                select().await.map_err(fail)?.ok_or(DB_UNAVAILABLE)?
+            }
         };
 
+        let stored_name: String = row.try_get("name").map_err(fail)?;
         let role: String = row.try_get("role").map_err(fail)?;
         let db_tok: String = row.try_get("auth_token").map_err(fail)?;
         let last_ip: String = row.try_get("last_ip").map_err(fail)?;
@@ -265,7 +283,7 @@ impl Database {
                 return Err(ADMIN_PROTECTED.into());
             }
         }
-        Ok(role)
+        Ok(AuthedPlayer { name: stored_name, role })
     }
 
     pub async fn set_player_role(&self, name: &str, role: &str) -> Result<()> {
@@ -377,37 +395,54 @@ impl Database {
         }
     }
 
-    pub async fn load_all_kv(&self) -> std::collections::HashMap<String, String> {
-        let mut map = std::collections::HashMap::new();
-        let Some(pool) = &self.pool else { return map };
-        match sqlx::query("SELECT k, v FROM kv_store").fetch_all(pool).await {
-            Ok(rows) => {
-                self.kv_loaded.store(true, Ordering::Release);
-                for r in rows {
-                    if let (Ok(k), Ok(v)) = (r.try_get::<String, _>("k"), r.try_get::<String, _>("v")) {
-                        map.insert(k, v);
-                    }
-                }
-            }
-            Err(e) => warn!("MariaDB kv_store load failed: {e}; kv writes disabled until restart"),
-        }
-        map
+    pub fn kv_loaded(&self) -> bool {
+        self.kv_loaded.load(Ordering::Acquire)
     }
 
-    pub async fn save_kv(&self, k: &str, v: &str) {
-        let Some(pool) = &self.pool else { return };
-        if !self.kv_loaded.load(Ordering::Acquire) {
-            return;
+    /// Call once the rows from `load_all_kv` are installed: opens logins and kv writes.
+    pub fn mark_kv_loaded(&self) {
+        self.kv_loaded.store(true, Ordering::Release);
+    }
+
+    /// Also creates the schema when the database was down at startup.
+    pub async fn retry_load_kv(&self) -> Result<Vec<(String, String)>> {
+        if let Some(pool) = &self.pool {
+            tokio::time::timeout(DB_CALL_TIMEOUT, init_schema(pool)).await??;
         }
-        if let Err(e) = sqlx::query(
-            "INSERT INTO kv_store (k, v) VALUES (?, ?) ON DUPLICATE KEY UPDATE v = VALUES(v)"
-        )
-        .bind(k)
-        .bind(v)
-        .execute(pool)
-        .await
-        {
-            warn!("MariaDB save_kv({k}) error: {e}");
+        self.load_all_kv().await
+    }
+
+    pub async fn load_all_kv(&self) -> Result<Vec<(String, String)>> {
+        let Some(pool) = &self.pool else {
+            anyhow::ensure!(!self.configured, "RFO_DB_URL is invalid");
+            return Ok(Vec::new());
+        };
+        let rows = tokio::time::timeout(DB_CALL_TIMEOUT, sqlx::query("SELECT k, v FROM kv_store").fetch_all(pool)).await??;
+        // Never skip a row: new state would replace a value this process has not seen.
+        let text = |r: &sqlx::mysql::MySqlRow, col: &str| -> Result<String> {
+            Ok(r.try_get(col).or_else(|_| {
+                r.try_get_unchecked::<Vec<u8>, _>(col).map(|b| String::from_utf8_lossy(&b).into_owned())
+            })?)
+        };
+        rows.iter().map(|r| Ok((text(r, "k")?, text(r, "v")?))).collect()
+    }
+
+    pub async fn save_kv(&self, k: &str, v: &str) -> std::result::Result<(), SaveError> {
+        if !self.configured {
+            return Ok(());
+        }
+        let Some(pool) = self.pool.as_ref().filter(|_| self.kv_loaded()) else {
+            return Err(SaveError::Unavailable("kv_store is not loaded".into()));
+        };
+        let query = sqlx::query("INSERT INTO kv_store (k, v) VALUES (?, ?) ON DUPLICATE KEY UPDATE v = VALUES(v)")
+            .bind(k)
+            .bind(v)
+            .execute(pool);
+        match tokio::time::timeout(DB_CALL_TIMEOUT, query).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e @ sqlx::Error::Database(_))) => Err(SaveError::Rejected(e.to_string())),
+            Ok(Err(e)) => Err(SaveError::Unavailable(e.to_string())),
+            Err(_) => Err(SaveError::Unavailable("timed out".into())),
         }
     }
 }
@@ -539,7 +574,12 @@ mod tests {
                 owner_claims: Default::default(),
             };
             assert!(db.is_banned("a", "1.2.3.4").await.is_err());
-            assert!(db.authenticate_and_get_role("a", "t", "1.2.3.4").await.is_err());
+            assert!(db.authenticate("a", "t", "1.2.3.4").await.is_err());
+            assert!(db.load_all_kv().await.is_err());
+            assert!(!db.kv_loaded());
+            db.mark_kv_loaded();
+            assert!(db.authenticate("a", "t", "1.2.3.4").await.is_err());
+            assert!(matches!(db.save_kv("k", "v").await, Err(SaveError::Unavailable(_))));
         }
     }
 }
