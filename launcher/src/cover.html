@@ -12,6 +12,7 @@ h1{font:700 min(31vh,19vw)/.86 Bahnschrift,"Segoe UI Black",Impact,sans-serif;fo
 .foot{position:absolute;inset:auto 5vw 6vh;display:flex;justify-content:space-between;align-items:end;gap:4vw}
 .server{font-size:3.2vh;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:52vw;unicode-bidi:plaintext}
 .stage{margin-top:.5vh;font-size:2vh;color:#e9cfc9}
+.stage.on{font-size:2.6vh;font-weight:700;color:#ffd98a}
 .hint{font-size:1.75vh;color:#e9cfc9;text-align:end;max-width:34vw;line-height:1.6;opacity:0;transition:opacity .6s}
 .hint.on{opacity:1}
 .bar{position:absolute;inset:auto 0 0;height:.7vh;background:#2b1a33;overflow:hidden;direction:ltr}
@@ -29,12 +30,12 @@ h1{font:700 min(31vh,19vw)/.86 Bahnschrift,"Segoe UI Black",Impact,sans-serif;fo
 <div class="foot"><div><div class="server" id="server"></div><div class="stage" id="stage"></div></div><div class="hint" id="hint"></div></div>
 <div class="bar"><i></i></div>
 <script>
-const T={ar:{game:"نشغّل اللعبة",connect:"نجهّز العالم",in_game:"أهلاً بك",hint:"أول تشغيل بعد التحديث يأخذ وقت أطول. اضغط Esc لو تبي تشوف شاشة اللعبة."},
-en:{game:"Starting the game",connect:"Preparing the world",in_game:"Welcome",hint:"The first start after an update takes longer. Press Esc to see the game's own screen."}};
+const T={ar:{game:"نشغّل اللعبة",connect:"نجهّز العالم",in_game:"أهلاً بك",held_up:"اللعبة تنتظرك: اضغط على هذه الشاشة ليكمل التحميل",hint:"أول تشغيل بعد التحديث يأخذ وقت أطول. اضغط Esc لو تبي تشوف شاشة اللعبة."},
+en:{game:"Starting the game",connect:"Preparing the world",in_game:"Welcome",held_up:"The game is waiting for you: click this screen to go on",hint:"The first start after an update takes longer. Press Esc to see the game's own screen."}};
 const $=id=>document.getElementById(id);let timer;
 chrome.webview.addEventListener("message",e=>{const m=e.data,l=(m.lang||navigator.language).startsWith("ar")?"ar":"en";
 document.documentElement.lang=l;document.documentElement.dir=l==="ar"?"rtl":"ltr";
-$("server").textContent=m.server;$("stage").textContent=T[l][m.stage]||"";$("hint").textContent=T[l].hint;
+$("server").textContent=m.server;$("stage").textContent=T[l][m.held_up?"held_up":m.stage]||"";$("stage").classList.toggle("on",!!m.held_up);$("hint").textContent=T[l].hint;
 timer??=setTimeout(()=>$("hint").classList.add("on"),60000)});
 chrome.webview.postMessage("ready");
 </script></html>

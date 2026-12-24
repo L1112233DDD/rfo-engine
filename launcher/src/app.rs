@@ -54,6 +54,8 @@ struct Joining {
 pub enum Ask {
     PickFolder,
     Minimize,
+    /// Bring the window back after `Minimize`.
+    Restore,
     Maximize,
     /// The colour theme changed.
     Recolor,
@@ -639,13 +641,16 @@ impl App {
             let mut rig = Real { app: self.clone(), addr, cancel };
             let end = join::run(&mut rig);
             self.log(format!("join ended: {end:?}"));
-            self.change(|g| match end {
-                End::Failed(failure) => {
-                    if let Some(j) = g.joining.as_mut() {
-                        j.failure = Some(failure);
+            self.change(|g| {
+                g.asks.push(Ask::Restore);
+                match end {
+                    End::Failed(failure) => {
+                        if let Some(j) = g.joining.as_mut() {
+                            j.failure = Some(failure);
+                        }
                     }
+                    End::Left | End::Cancelled => g.joining = None,
                 }
-                End::Left | End::Cancelled => g.joining = None,
             });
         });
     }

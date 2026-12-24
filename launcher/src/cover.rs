@@ -254,6 +254,11 @@ impl Cover {
         }
     }
 
+    /// The start screen cannot be passed while the player is in another program.
+    fn held_up(&self, front: HWND) -> bool {
+        self.game.is_some_and(|(game, seen)| front != game && seen.elapsed() >= PRESS_FROM)
+    }
+
     /// Before the game has a window: the player is not in a program of their own.
     unsafe fn starting_in_front(&self, front: HWND) -> bool {
         front.0.is_null() || front == self.main || program_of(front).starts_with("vodka")
@@ -329,7 +334,8 @@ impl Cover {
         }
         self.place(front);
 
-        if let (true, Some(wv), Some(state)) = (self.page_ready, &self.webview, loading) {
+        if let (true, Some(wv), Some(mut state)) = (self.page_ready, &self.webview, loading) {
+            state["held_up"] = (waiting && self.held_up(front)).into();
             let text = state.to_string();
             if text != self.sent && wv.PostWebMessageAsJson(&HSTRING::from(text.as_str())).is_ok() {
                 self.sent = text;

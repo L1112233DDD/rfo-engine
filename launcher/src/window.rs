@@ -316,6 +316,11 @@ unsafe fn deliver(hwnd: HWND) {
             Ask::Minimize => {
                 let _ = ShowWindow(hwnd, SW_MINIMIZE);
             }
+            Ask::Restore => {
+                if IsIconic(hwnd).as_bool() {
+                    links::show(hwnd);
+                }
+            }
             Ask::Maximize => {
                 let _ = ShowWindow(hwnd, if IsZoomed(hwnd).as_bool() { SW_RESTORE } else { SW_MAXIMIZE });
             }
