@@ -4,6 +4,7 @@ use crate::join::{BridgeStatus, Failure};
 use crate::config;
 use anyhow::{Context, Result};
 use rfo_shared::{RfoConfig, LOCAL_IPC_PORT};
+use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
@@ -15,6 +16,9 @@ const GAME_PROCESSES: [&str; 3] = ["vodka.exe", "gta vi.exe", "game_scarlett_mas
 const VODKA_LAUNCHER: &str = "vodka-launcher.exe";
 const BRIDGE_ASI: &str = "rfo_bridge.asi";
 const VICEHOOK: &str = "ViceHook.dll";
+/// An empty file of this name makes VODKA's launcher keep its settings beside itself.
+const PORTABLE: &str = "vodka-portable.txt";
+const SETTINGS: &str = "launcher-config.json";
 
 pub fn exe_dir() -> PathBuf {
     std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_else(|| ".".into())
@@ -55,15 +59,47 @@ pub fn vodka_launcher_open() -> bool {
     processes().iter().any(|(_, n)| n == VODKA_LAUNCHER)
 }
 
-/// VODKA's own switch for native mods; the bridge is one. Only read, never written.
-pub fn native_mods_off() -> bool {
-    let Some(roaming) = std::env::var_os("APPDATA") else { return false };
-    let file = PathBuf::from(roaming).join("app.skuza.vodka").join("launcher-config.json");
-    fs::read(file)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| v["launch"]["disableNativeMods"].as_bool())
-        .unwrap_or(false)
+/// VODKA's launcher runs once per player and an open one swallows the start of ours. Our own copy
+/// left from an earlier join is closed; the player's window is theirs to close.
+pub fn free_the_starter(play: &Path) -> Result<(), Failure> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::*;
+    let ours = play.join(VODKA_LAUNCHER);
+    let mut theirs = false;
+    for (pid, _) in processes().into_iter().filter(|(_, n)| n == VODKA_LAUNCHER) {
+        unsafe {
+            let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE;
+            // One that cannot be opened was started as administrator, so not by us.
+            let Ok(process) = OpenProcess(access, false, pid) else {
+                theirs = true;
+                continue;
+            };
+            let mut buf = [0u16; 1024];
+            let mut len = buf.len() as u32;
+            let named = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len);
+            let path = PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
+            if named.is_ok() && same_file(&path, &ours) {
+                let _ = TerminateProcess(process, 0);
+                WaitForSingleObject(process, 5_000);
+            } else {
+                theirs = true;
+            }
+            let _ = CloseHandle(process);
+        }
+    }
+    if theirs { Err(Failure::new("E12", "")) } else { Ok(()) }
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Where VODKA keeps its settings: beside itself when portable, else in the player's profile.
+fn vodka_settings_dir(root: &Path) -> Option<PathBuf> {
+    if root.join(PORTABLE).is_file() {
+        return Some(root.to_path_buf());
+    }
+    std::env::var_os("APPDATA").map(|r| PathBuf::from(r).join("app.skuza.vodka"))
 }
 
 /// The folder that holds `Game` and `Engine`, from the folder itself or one of those two.
@@ -94,68 +130,76 @@ pub fn apply_base_folder(cfg: &mut RfoConfig, base: &Path) {
     cfg.extra_dlls = vec![text(game.join("oden_modmenu.dll"))];
 }
 
-/// Files that were off or absent before a join, to be switched off afterwards.
-#[derive(Debug, Default)]
-pub struct Enabled(Vec<PathBuf>);
-
-fn disabled_name(path: &Path) -> PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".disabled");
-    path.with_file_name(name)
-}
-
-impl Enabled {
-    fn enable(&mut self, path: PathBuf) -> std::io::Result<()> {
-        let off = disabled_name(&path);
-        if !path.exists() && off.exists() {
-            fs::rename(off, &path)?;
-            self.0.push(path);
-        }
-        Ok(())
-    }
-
-    /// Single player stays as the player had it.
-    pub fn restore(&mut self) {
-        for path in self.0.drain(..) {
-            let off = disabled_name(&path);
-            if path.exists() && !off.exists() {
-                let _ = fs::rename(&path, off);
-            }
+/// The player's VODKA settings with our mods folder in them. Saves and shader caches stay where
+/// the player's own VODKA has them.
+fn play_settings(theirs: Option<Value>, root: &Path, settings: &Path, mods: &Path, cfg: &RfoConfig) -> Value {
+    let mut all = theirs.filter(Value::is_object).unwrap_or_else(|| json!({}));
+    for part in ["paths", "launch"] {
+        if !all[part].is_object() {
+            all[part] = json!({});
         }
     }
-}
-
-/// Copies the bridge and its settings into the mods folder. `from` holds the launcher's files.
-pub fn install(root: &Path, from: &Path, cfg: &RfoConfig, enabled: &mut Enabled) -> Result<(), Failure> {
-    let mods = root.join("mods");
-    let fail = |e: anyhow::Error| Failure::new("E05", format!("{e:#}"));
-    let bridge = fs::read(from.join("rfo_bridge.dll")).map_err(|e| Failure::new("E04", format!("rfo_bridge.dll: {e}")))?;
-    fs::create_dir_all(&mods).context("create mods folder").map_err(fail)?;
-    let (asi, hook) = (mods.join(BRIDGE_ASI), mods.join(VICEHOOK));
-    for path in [&asi, &hook] {
-        enabled.enable(path.clone()).with_context(|| format!("enable {}", path.display())).map_err(fail)?;
-    }
-    let new = [&asi, &hook].into_iter().filter(|p| !p.exists()).cloned().collect::<Vec<_>>();
-    if fs::read(&asi).ok().as_deref() != Some(&bridge) {
-        config::replace(&asi, &bridge).map_err(fail)?;
-    }
-    for (name, target) in [(VICEHOOK, hook), ("hid.dll", root.join("hid.dll"))] {
-        let source = from.join(name);
-        if source.is_file() && !target.exists() {
-            fs::copy(&source, &target).with_context(|| format!("copy {}", target.display())).map_err(fail)?;
+    let text = |p: PathBuf| p.display().to_string();
+    for (key, default) in [
+        ("larpExe", text(root.join("vodka.exe"))),
+        ("dataDir", text(settings.join("data"))),
+        ("cacheDir", text(settings.join("cache"))),
+        ("gameDir", cfg.game_root.clone()),
+    ] {
+        // An empty one means "beside the launcher", which is another folder for our copy.
+        if all["paths"][key].as_str().is_none_or(|v| v.trim().is_empty()) {
+            all["paths"][key] = default.into();
         }
     }
-    enabled.0.extend(new);
-    config::save(&mods.join("rfo.toml"), cfg).map_err(fail)
+    all["paths"]["modsDir"] = text(mods.to_path_buf()).into();
+    all["launch"]["disableNativeMods"] = false.into();
+    all
 }
 
-pub fn start_vodka(root: &Path) -> Result<(), Failure> {
-    let exe = root.join(VODKA_LAUNCHER);
+fn put(target: &Path, data: &[u8]) -> Result<()> {
+    if fs::read(target).ok().as_deref() == Some(data) {
+        return Ok(());
+    }
+    config::replace(target, data)
+}
+
+/// Builds the folder a server is played from: a copy of VODKA's launcher with settings of its own
+/// and the mods for the server. VODKA and the game are only read. `from` holds the launcher's files.
+pub fn install(root: &Path, from: &Path, play: &Path, cfg: &RfoConfig) -> Result<(), Failure> {
+    install_with(root, vodka_settings_dir(root).as_deref().unwrap_or(root), from, play, cfg)
+}
+
+fn install_with(root: &Path, settings: &Path, from: &Path, play: &Path, cfg: &RfoConfig) -> Result<(), Failure> {
+    let missing = |name: &str, e: std::io::Error| Failure::new("E04", format!("{name}: {e}"));
+    let bridge = fs::read(from.join("rfo_bridge.dll")).map_err(|e| missing("rfo_bridge.dll", e))?;
+    let starter = fs::read(root.join(VODKA_LAUNCHER)).map_err(|e| missing(VODKA_LAUNCHER, e))?;
+    let (mods, their_mods) = (play.join("mods"), root.join("mods"));
+    let hook = [their_mods.join(VICEHOOK), their_mods.join("ViceHook.dll.disabled"), from.join(VICEHOOK), mods.join(VICEHOOK)]
+        .iter()
+        .find_map(|p| fs::read(p).ok())
+        .ok_or_else(|| Failure::new("E04", VICEHOOK))?;
+    let theirs = fs::read(settings.join(SETTINGS)).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    let write = || -> Result<()> {
+        fs::create_dir_all(&mods).context("create mods folder")?;
+        put(&play.join(VODKA_LAUNCHER), &starter)?;
+        put(&play.join(PORTABLE), b"")?;
+        put(&play.join(SETTINGS), &serde_json::to_vec_pretty(&play_settings(theirs, root, settings, &mods, cfg))?)?;
+        put(&mods.join(VICEHOOK), &hook)?;
+        put(&mods.join(BRIDGE_ASI), &bridge)?;
+        config::save(&mods.join("rfo.toml"), cfg)
+    };
+    write().map_err(|e| Failure::new("E05", format!("{e:#}")))
+}
+
+pub fn start_vodka(play: &Path) -> Result<(), Failure> {
+    let exe = play.join(VODKA_LAUNCHER);
     // Its "quick play" shortcut: starts the game with the player's own VODKA settings. A version
     // without it opens its window, where the player presses Play.
     Command::new(&exe)
         .arg("--play")
-        .current_dir(root)
+        .current_dir(play)
+        // Without this VODKA loads the mods beside vodka.exe as well.
+        .env("LARP_MODS_DIR_ONLY", "1")
         .spawn()
         .map(drop)
         .map_err(|e| Failure::new("E06", format!("{}: {e}", exe.display())))
@@ -284,25 +328,33 @@ mod tests {
     struct Setup {
         dir: PathBuf,
         root: PathBuf,
+        settings: PathBuf,
         from: PathBuf,
+        play: PathBuf,
     }
     impl Setup {
         fn new(tag: &str) -> Self {
             let dir = std::env::temp_dir().join(format!("rfo-game-{tag}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
-            let (root, from) = (dir.join("VODKA"), dir.join("app"));
-            fs::create_dir_all(root.join("mods")).unwrap();
-            fs::create_dir_all(&from).unwrap();
-            fs::write(from.join("rfo_bridge.dll"), b"new bridge").unwrap();
-            Self { dir, root, from }
+            let s = Self {
+                root: dir.join("VODKA"),
+                settings: dir.join("settings"),
+                from: dir.join("app"),
+                play: dir.join("play"),
+                dir,
+            };
+            for d in [&s.root.join("mods"), &s.settings, &s.from] {
+                fs::create_dir_all(d).unwrap();
+            }
+            fs::write(s.root.join(VODKA_LAUNCHER), b"vodka 1").unwrap();
+            fs::write(s.from.join("rfo_bridge.dll"), b"new bridge").unwrap();
+            s
         }
-        fn mods(&self) -> Vec<String> {
-            let mut n: Vec<_> = fs::read_dir(self.root.join("mods"))
-                .unwrap()
-                .map(|e| e.unwrap().file_name().into_string().unwrap())
-                .collect();
-            n.sort();
-            n
+        fn install(&self, cfg: &RfoConfig) -> Result<(), Failure> {
+            install_with(&self.root, &self.settings, &self.from, &self.play, cfg)
+        }
+        fn settings(&self) -> Value {
+            serde_json::from_slice(&fs::read(self.play.join(SETTINGS)).unwrap()).unwrap()
         }
     }
     impl Drop for Setup {
@@ -311,38 +363,66 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_join_switches_the_mod_on_and_leaving_switches_it_off_again() {
-        let s = Setup::new("toggle");
-        let mods = s.root.join("mods");
-        fs::write(mods.join("rfo_bridge.asi.disabled"), b"old bridge").unwrap();
-        fs::write(mods.join("ViceHook.dll.disabled"), b"hook").unwrap();
-        fs::write(mods.join("Other.asi.disabled"), b"other").unwrap();
-        let cfg = RfoConfig { server_addr: "play.example.com:30120".into(), ..RfoConfig::default() };
-        let mut enabled = Enabled::default();
-        install(&s.root, &s.from, &cfg, &mut enabled).unwrap();
-        assert_eq!(s.mods(), ["Other.asi.disabled", "ViceHook.dll", "rfo.toml", "rfo_bridge.asi"]);
-        assert_eq!(fs::read(mods.join("rfo_bridge.asi")).unwrap(), b"new bridge");
-        assert_eq!(config::load(&mods.join("rfo.toml")).unwrap().server_addr, "play.example.com:30120");
-        enabled.restore();
-        assert_eq!(s.mods(), ["Other.asi.disabled", "ViceHook.dll.disabled", "rfo.toml", "rfo_bridge.asi.disabled"]);
+    fn all_files(dir: &Path) -> Vec<(PathBuf, Vec<u8>, std::time::SystemTime)> {
+        let mut out = Vec::new();
+        for e in fs::read_dir(dir).unwrap().map(|e| e.unwrap()) {
+            match e.path() {
+                p if p.is_dir() => out.extend(all_files(&p)),
+                p => out.push((p.clone(), fs::read(&p).unwrap(), e.metadata().unwrap().modified().unwrap())),
+            }
+        }
+        out.sort();
+        out
     }
 
     #[test]
-    fn a_mod_that_was_on_stays_on_and_a_new_one_goes_off() {
+    fn a_join_changes_nothing_in_vodka() {
+        let s = Setup::new("untouched");
+        let mods = s.root.join("mods");
+        fs::write(mods.join("rfo_bridge.asi.disabled"), b"old bridge").unwrap();
+        fs::write(mods.join("ViceHook.dll.disabled"), b"hook").unwrap();
+        fs::write(mods.join("Other.asi"), b"other").unwrap();
+        fs::write(s.settings.join(SETTINGS), br#"{"theme":"ember","paths":{"dataDir":"S:\\saves","modsDir":""},"launch":{"disableNativeMods":true,"vsync":1}}"#).unwrap();
+        let before = (all_files(&s.root), all_files(&s.settings));
+        let cfg = RfoConfig { server_addr: "play.example.com:30120".into(), game_root: "G:\\Game".into(), ..RfoConfig::default() };
+        s.install(&cfg).unwrap();
+        assert_eq!((all_files(&s.root), all_files(&s.settings)), before);
+
+        let ours = s.play.join("mods");
+        let mut names: Vec<_> = fs::read_dir(&ours).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        assert_eq!(names, ["ViceHook.dll", "rfo.toml", "rfo_bridge.asi"]);
+        assert_eq!(fs::read(ours.join(BRIDGE_ASI)).unwrap(), b"new bridge");
+        assert_eq!(config::load(&ours.join("rfo.toml")).unwrap().server_addr, "play.example.com:30120");
+        let v = s.settings();
+        assert_eq!((v["theme"].as_str(), v["launch"]["vsync"].as_i64()), (Some("ember"), Some(1)));
+        assert_eq!(v["launch"]["disableNativeMods"], false);
+        assert_eq!(v["paths"]["dataDir"], "S:\\saves");
+        assert_eq!(v["paths"]["cacheDir"], s.settings.join("cache").display().to_string());
+        assert_eq!(v["paths"]["larpExe"], s.root.join("vodka.exe").display().to_string());
+        assert_eq!(v["paths"]["modsDir"], ours.display().to_string());
+        assert_eq!(v["paths"]["gameDir"], "G:\\Game");
+        assert!(s.play.join(PORTABLE).is_file());
+    }
+
+    #[test]
+    fn a_newer_vodka_reaches_our_copy_and_missing_files_are_named() {
         let s = Setup::new("fresh");
-        fs::write(s.from.join("ViceHook.dll"), b"hook").unwrap();
-        fs::write(s.from.join("hid.dll"), b"hid").unwrap();
-        fs::write(s.root.join("hid.dll"), b"player's own").unwrap();
-        fs::write(s.root.join("mods").join("rfo_bridge.asi"), b"old bridge").unwrap();
-        let mut enabled = Enabled::default();
-        install(&s.root, &s.from, &RfoConfig::default(), &mut enabled).unwrap();
-        enabled.restore();
-        assert_eq!(s.mods(), ["ViceHook.dll.disabled", "rfo.toml", "rfo_bridge.asi"]);
-        assert_eq!(fs::read(s.root.join("hid.dll")).unwrap(), b"player's own");
+        let cfg = RfoConfig::default();
+        let failure = s.install(&cfg).unwrap_err();
+        assert_eq!((failure.code, failure.detail.as_str()), ("E04", VICEHOOK));
+        assert!(!s.play.exists());
+
+        fs::write(s.from.join(VICEHOOK), b"shipped hook").unwrap();
+        s.install(&cfg).unwrap();
+        fs::write(s.root.join(VODKA_LAUNCHER), b"vodka 2").unwrap();
+        fs::write(s.root.join("mods").join(VICEHOOK), b"their hook").unwrap();
+        s.install(&cfg).unwrap();
+        assert_eq!(fs::read(s.play.join(VODKA_LAUNCHER)).unwrap(), b"vodka 2");
+        assert_eq!(fs::read(s.play.join("mods").join(VICEHOOK)).unwrap(), b"their hook");
 
         fs::remove_file(s.from.join("rfo_bridge.dll")).unwrap();
-        assert_eq!(install(&s.root, &s.from, &RfoConfig::default(), &mut enabled).unwrap_err().code, "E04");
+        assert_eq!(s.install(&cfg).unwrap_err().code, "E04");
     }
 
     #[test]

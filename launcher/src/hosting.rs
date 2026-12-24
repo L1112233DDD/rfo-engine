@@ -9,7 +9,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows::Win32::System::Console::{
-    AttachConsole, FreeConsole, GenerateConsoleCtrlEvent, SetConsoleCtrlHandler, CTRL_C_EVENT,
+    AttachConsole, FreeConsole, GenerateConsoleCtrlEvent, GetStdHandle, SetConsoleCtrlHandler, SetStdHandle, CTRL_C_EVENT,
+    STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
@@ -97,6 +98,7 @@ fn send_ctrl_c(pid: u32) -> bool {
     static CONSOLE: Mutex<()> = Mutex::new(());
     let _one = CONSOLE.lock();
     unsafe {
+        let own = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|id| (id, GetStdHandle(id).unwrap_or_default()));
         let _ = FreeConsole();
         if AttachConsole(pid).is_err() {
             return false;
@@ -104,9 +106,40 @@ fn send_ctrl_c(pid: u32) -> bool {
         let _ = SetConsoleCtrlHandler(None, true);
         let sent = GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0).is_ok();
         let _ = FreeConsole();
+        // Attaching put that console's handles in place. They are dead now, and with them no program starts.
+        for (id, handle) in own {
+            let _ = SetStdHandle(id, handle);
+        }
         // Children started later would inherit "ignore Ctrl+C"; the event needs a moment to pass first.
         std::thread::sleep(Duration::from_millis(200));
         let _ = SetConsoleCtrlHandler(None, false);
         sent
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::HANDLE;
+
+    #[test]
+    fn programs_still_start_after_a_server_was_stopped() {
+        let ids = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
+        let before = ids.map(|id| unsafe { GetStdHandle(id) }.unwrap_or_default());
+        // The launcher is a windowed program: it has none of its own.
+        for id in ids {
+            unsafe { SetStdHandle(id, HANDLE::default()) }.unwrap();
+        }
+        let mut server = Command::new("ping").args(["-n", "30", "127.0.0.1"]).creation_flags(CREATE_NO_WINDOW.0).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let asked = send_ctrl_c(server.id());
+        let next = Command::new("cmd").args(["/c", "exit"]).creation_flags(CREATE_NO_WINDOW.0).status();
+        for (id, handle) in ids.into_iter().zip(before) {
+            unsafe { SetStdHandle(id, handle) }.unwrap();
+        }
+        let _ = server.kill();
+        let _ = server.wait();
+        assert!(asked);
+        assert!(next.is_ok_and(|s| s.success()));
     }
 }

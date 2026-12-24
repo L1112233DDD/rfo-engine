@@ -94,8 +94,6 @@ pub struct App {
     log_file: Mutex<Option<std::fs::File>>,
     /// One save at a time: they share a temporary file, and an older state must not land last.
     saving: Mutex<()>,
-    /// Mods switched on for a join. Taken after `inner`, never before it.
-    enabled: Mutex<game::Enabled>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -151,6 +149,11 @@ fn player_name(text: &str) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
+/// Servers are played from here, so that VODKA and the game stay as the player has them.
+fn play_dir() -> PathBuf {
+    data_dir().join("play")
+}
+
 pub fn data_dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from).join("RFO Engine")
 }
@@ -165,8 +168,8 @@ impl App {
 
         // A launcher unpacked into a fresh folder has no rfo.toml of its own: adopt the installed
         // one, so the player's name, token and server are not overwritten.
-        let installed = game::vodka_mods().map(|m| m.join("rfo.toml"));
-        let installed = installed.and_then(|p| config::load(&p).ok());
+        let installed = [Some(play_dir().join("mods")), game::vodka_mods()];
+        let installed = installed.into_iter().flatten().find_map(|m| config::load(&m.join("rfo.toml")).ok());
         let (mut cfg, mut save) = config::adopt(config::load(&cfg_path).ok(), installed);
         if cfg.player_token.trim().is_empty() {
             cfg.player_token = uuid::Uuid::new_v4().to_string();
@@ -209,7 +212,6 @@ impl App {
             wake,
             log_file: Mutex::new(std::fs::File::create(log_path).ok()),
             saving: Mutex::new(()),
-            enabled: Mutex::default(),
         });
         app.log(format!("launcher {} started", update::CURRENT_VERSION));
         if let Err(e) = saved {
@@ -433,7 +435,7 @@ impl App {
                 let path = match what.as_str() {
                     "logs" => Some(data_dir().join("logs")),
                     "config" => self.lock().cfg_path.parent().map(Path::to_path_buf),
-                    "mods" => game::vodka_mods(),
+                    "mods" => Some(play_dir().join("mods")),
                     _ => None,
                 };
                 match path.filter(|p| p.is_dir()) {
@@ -502,15 +504,14 @@ impl App {
             }
         };
         let vodka = game::vodka_root();
-        let has = |name: &str| yes(vodka.as_ref().is_some_and(|r| r.join(name).is_file()));
         let mut out = format!(
-            "RFO launcher {} (protocol {PROTOCOL_VERSION})\nVODKA: {} | rfo_bridge.asi: {} | ViceHook.dll: {} | native mods off: {}\n\
+            "RFO launcher {} (protocol {PROTOCOL_VERSION})\nVODKA: {} | our rfo_bridge.asi: {} | our ViceHook.dll: {} | old rfo_bridge.asi in VODKA: {}\n\
              bridge file: {} | game exe: {} | engine exe: {} | game running: {}\nservers online: {}/{}\n--- log ---\n",
             update::CURRENT_VERSION,
             yes(vodka.is_some()),
-            has("mods/rfo_bridge.asi"),
-            has("mods/ViceHook.dll"),
-            yes(game::native_mods_off()),
+            yes(play_dir().join("mods/rfo_bridge.asi").is_file()),
+            yes(play_dir().join("mods/ViceHook.dll").is_file()),
+            yes(vodka.as_ref().is_some_and(|r| r.join("mods/rfo_bridge.asi").is_file())),
             yes(game::exe_dir().join("rfo_bridge.dll").is_file()),
             yes(Path::new(&g.cfg.game_exe).is_file()),
             yes(Path::new(&g.cfg.engine_exe).is_file()),
@@ -634,15 +635,6 @@ impl App {
                 }
                 End::Left | End::Cancelled => g.joining = None,
             });
-            // After a refused or cancelled join the game may still be open and using the files.
-            while game::is_running() {
-                std::thread::sleep(Duration::from_secs(1));
-            }
-            let g = self.lock();
-            // A join that began meanwhile needs them and switches them off at its own end.
-            if g.joining.as_ref().is_none_or(|j| j.failure.is_some()) {
-                self.enabled.lock().unwrap_or_else(|e| e.into_inner()).restore();
-            }
         });
     }
 
@@ -700,7 +692,7 @@ impl App {
             };
             let result = std::env::current_exe()
                 .map_err(anyhow::Error::from)
-                .and_then(|exe| update::download_and_install(&release, &exe, game::vodka_mods().as_deref(), &progress));
+                .and_then(|exe| update::download_and_install(&release, &exe, &progress));
             match result {
                 Ok(lines) => {
                     lines.into_iter().for_each(|l| self.log(l));
@@ -834,7 +826,6 @@ fn state(g: &mut Inner) -> Value {
         "game": {
             "running": g.game_running,
             "vodka": game::vodka_root().is_some(),
-            "mods_off": game::native_mods_off(),
             "found": Path::new(&g.cfg.game_exe).is_file(),
             "folder": Path::new(&g.cfg.game_root).parent().map(|p| p.display().to_string()),
             "bridge_file": dir.join("rfo_bridge.dll").is_file(),
@@ -888,8 +879,9 @@ impl Rig for Real {
         let cfg = self.app.lock().cfg.clone();
         match game::vodka_root() {
             Some(root) => {
-                let mut enabled = self.app.enabled.lock().unwrap_or_else(|e| e.into_inner());
-                game::install(&root, &game::exe_dir(), &cfg, &mut enabled)
+                let play = play_dir();
+                game::free_the_starter(&play)?;
+                game::install(&root, &game::exe_dir(), &play, &cfg)
             }
             None => Ok(()),
         }
@@ -897,7 +889,7 @@ impl Rig for Real {
 
     fn start(&mut self) -> Result<(), Failure> {
         match game::vodka_root() {
-            Some(root) => game::start_vodka(&root),
+            Some(_) => game::start_vodka(&play_dir()),
             None => {
                 let (cfg, path) = {
                     let g = self.app.lock();

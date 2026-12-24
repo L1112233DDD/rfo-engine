@@ -49,7 +49,7 @@ What launchers show about the server comes from `GET /info.json` on the game por
    .\target\release\rfo-launcher.exe
    ```
 2. Set your name in Settings, then type `HOST_PUBLIC_IP:30120` or paste an invite link and press **Connect**.
-3. With VODKA installed the launcher puts the bridge in its mods folder and starts the game through VODKA with your VODKA settings. If only the VODKA window opens, press **Play** there. Mods that were off are switched off again when the game closes.
+3. With VODKA installed the game starts through it with your VODKA settings and saves. The launcher keeps the server's mods in its own folder, `%LOCALAPPDATA%\RFO Engine\play`, and writes nothing into VODKA or the game. Your single player mods are not loaded on servers. Close the VODKA window before joining. If only the VODKA window opens, press **Play** there.
 4. Without VODKA it starts `Engine\bin\GTA VI.exe` (fallback to game exe) and injects `rfo_bridge.dll` (+ any extra DLLs).
 
 ## Manual bridge injection (if you launch game yourself)

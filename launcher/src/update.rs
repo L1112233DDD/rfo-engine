@@ -1,6 +1,6 @@
 //! GitHub release check, download and install. Never reads or writes rfo.toml.
 
-use crate::manifest::{self, Manifest, ASSETS, BRIDGE_ASSET, LAUNCHER_ASSET};
+use crate::manifest::{self, Manifest, ASSETS, LAUNCHER_ASSET};
 use anyhow::{bail, ensure, Context, Result};
 use std::fs;
 use std::io::{Read, Write};
@@ -52,7 +52,6 @@ pub fn check() -> Result<Option<Manifest>> {
 pub fn download_and_install(
     release: &Manifest,
     self_exe: &Path,
-    vodka_mods: Option<&Path>,
     progress: &dyn Fn(u64, u64),
 ) -> Result<Vec<String>> {
     ensure!(manifest::is_upgrade(CURRENT_VERSION, &release.version)?, "already up to date");
@@ -65,28 +64,23 @@ pub fn download_and_install(
         files.push((name, https_get(&url, size, &|n| progress(before + n, total))?));
         before += size;
     }
-    install(release, &files, self_exe, vodka_mods)
+    install(release, &files, self_exe)
 }
 
-/// Checks every hash first, then replaces the files next to the launcher, then the VODKA copy.
+/// Checks every hash first, then replaces the files next to the launcher.
 pub fn install(
     release: &Manifest,
     files: &[(&str, Vec<u8>)],
     self_exe: &Path,
-    vodka_mods: Option<&Path>,
 ) -> Result<Vec<String>> {
     let app_dir = self_exe.parent().context("launcher has no parent folder")?;
     let mut plan = Vec::new();
-    let mut bridge: &[u8] = &[];
     for name in ASSETS {
         let (_, data) = files
             .iter()
             .find(|(n, _)| *n == name)
             .with_context(|| format!("{name} was not downloaded"))?;
         release.verify_file(name, data)?;
-        if name == BRIDGE_ASSET {
-            bridge = data;
-        }
         let target = if name == LAUNCHER_ASSET { self_exe.to_path_buf() } else { app_dir.join(name) };
         plan.push((target, data));
     }
@@ -115,34 +109,8 @@ pub fn install(
         replaced.push((target.as_path(), existed));
     }
 
-    let mut log = vec![format!("[rfo] updated to {} in {}", release.version, app_dir.display())];
-    // A mod that is switched off or absent stays so; the next join puts the new one in.
-    if let Some(asi) = vodka_mods.map(|m| m.join("rfo_bridge.asi")).filter(|p| p.is_file()) {
-        log.push(install_bridge_asi(bridge, &asi));
-    }
+    let log = vec![format!("[rfo] updated to {} in {}", release.version, app_dir.display())];
     Ok(log)
-}
-
-/// The game's copy is only ever replaced in place; a held file is skipped, not moved aside.
-fn install_bridge_asi(data: &[u8], target: &Path) -> String {
-    let close_game = "close the game; the next join puts it in place";
-    if let Err(e) = fs::OpenOptions::new().write(true).open(target) {
-        return format!(
-            "[rfo] VODKA bridge skipped: {} is in use or not writable ({e}); {close_game}",
-            target.display()
-        );
-    }
-    let result = stage(target, data).and_then(|new| {
-        let replaced = backup(target).and_then(|_| fs::rename(&new, target).context("replace"));
-        if replaced.is_err() {
-            let _ = fs::remove_file(&new);
-        }
-        replaced
-    });
-    match result {
-        Ok(()) => format!("[rfo] VODKA bridge updated: {}", target.display()),
-        Err(e) => format!("[rfo] VODKA bridge skipped: {e:#}; {close_game}"),
-    }
 }
 
 fn sibling(path: &Path, suffix: &str) -> PathBuf {
@@ -200,6 +168,7 @@ fn swap_in(new: &Path, target: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use manifest::BRIDGE_ASSET;
     use crate::manifest::{sha256_hex, verify_manifest, FileEntry};
     use ed25519_dalek::{Signer, SigningKey};
 
@@ -231,7 +200,6 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("rfo-update-{tag}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(dir.join("app")).unwrap();
-            fs::create_dir_all(dir.join("mods")).unwrap();
             Self(dir)
         }
     }
@@ -252,17 +220,6 @@ mod tests {
         tampered.push(b' ');
         assert!(verify_manifest(&tampered, &sig, &public).is_err());
         assert!(verify_manifest(&bytes, &sig[..63], &public).is_err());
-    }
-
-    #[test]
-    fn a_switched_off_bridge_is_not_switched_on_by_an_update() {
-        let t = TempDir::new("off");
-        let (app, mods) = (t.0.join("app"), t.0.join("mods"));
-        fs::write(mods.join("rfo_bridge.asi.disabled"), b"old asi").unwrap();
-        let m = release("9.0.0", b"new dll", b"new exe");
-        let files = [(BRIDGE_ASSET, b"new dll".to_vec()), (LAUNCHER_ASSET, b"new exe".to_vec())];
-        install(&m, &files, &app.join(LAUNCHER_ASSET), Some(&mods)).unwrap();
-        assert!(!mods.join("rfo_bridge.asi").exists());
     }
 
     #[test]
@@ -307,25 +264,20 @@ mod tests {
     #[test]
     fn install_replaces_with_backups_and_leaves_config() {
         let t = TempDir::new("ok");
-        let (app, mods) = (t.0.join("app"), t.0.join("mods"));
+        let app = t.0.join("app");
         let exe = app.join("renamed-launcher.exe");
         fs::write(&exe, b"old exe").unwrap();
         fs::write(app.join(BRIDGE_ASSET), b"old dll").unwrap();
-        fs::write(mods.join("rfo_bridge.asi"), b"old asi").unwrap();
         fs::write(app.join("rfo.toml"), b"app cfg").unwrap();
-        fs::write(mods.join("rfo.toml"), b"mods cfg").unwrap();
         let m = release("9.0.0", b"new dll", b"new exe");
         let files = [(BRIDGE_ASSET, b"new dll".to_vec()), (LAUNCHER_ASSET, b"new exe".to_vec())];
-        install(&m, &files, &exe, Some(&mods)).unwrap();
+        install(&m, &files, &exe).unwrap();
         let read = |p: PathBuf| fs::read(p).unwrap();
         assert_eq!(read(exe.clone()), b"new exe");
         assert_eq!(read(sibling(&exe, ".bak")), b"old exe");
         assert_eq!(read(app.join(BRIDGE_ASSET)), b"new dll");
         assert_eq!(read(app.join("rfo_bridge.dll.bak")), b"old dll");
-        assert_eq!(read(mods.join("rfo_bridge.asi")), b"new dll");
-        assert_eq!(read(mods.join("rfo_bridge.asi.bak")), b"old asi");
         assert_eq!(read(app.join("rfo.toml")), b"app cfg");
-        assert_eq!(read(mods.join("rfo.toml")), b"mods cfg");
     }
 
     #[test]
@@ -337,41 +289,31 @@ mod tests {
         fs::write(app.join(BRIDGE_ASSET), b"old dll").unwrap();
         let m = release("9.0.0", b"new dll", b"new exe");
         let files = [(BRIDGE_ASSET, b"new dll".to_vec()), (LAUNCHER_ASSET, b"evil".to_vec())];
-        assert!(install(&m, &files, &exe, None).is_err());
+        assert!(install(&m, &files, &exe).is_err());
         assert_eq!(fs::read(&exe).unwrap(), b"old exe");
         assert_eq!(fs::read(app.join(BRIDGE_ASSET)).unwrap(), b"old dll");
     }
 
-    /// A real running image: replaceable next to the launcher, skipped in VODKA\mods.
+    /// A real running image is moved aside, not refused.
     #[cfg(windows)]
     #[test]
-    fn running_image_is_swapped_for_self_and_skipped_for_vodka() {
+    fn a_running_launcher_is_swapped() {
         let t = TempDir::new("run");
         let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
         let exe = t.0.join("app").join(LAUNCHER_ASSET);
-        let asi = t.0.join("mods").join("rfo_bridge.asi");
         fs::copy(system.join("PING.EXE"), &exe).unwrap();
-        fs::copy(system.join("PING.EXE"), &asi).unwrap();
-        let spawn = |path: &Path| {
-            std::process::Command::new(path)
-                .args(["-n", "30", "127.0.0.1"])
-                .stdout(std::process::Stdio::null())
-                .spawn()
-                .unwrap()
-        };
-        let mut children = [spawn(&exe), spawn(&asi)];
-        let original = fs::read(&asi).unwrap();
+        let mut child = std::process::Command::new(&exe)
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
         let m = release("9.0.0", b"new dll", b"new exe");
         let files = [(BRIDGE_ASSET, b"new dll".to_vec()), (LAUNCHER_ASSET, b"new exe".to_vec())];
-        let result = install(&m, &files, &exe, Some(&t.0.join("mods")));
-        let after = (fs::read(&exe).unwrap(), fs::read(&asi).unwrap());
-        for child in &mut children {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        let log = result.unwrap();
-        assert_eq!(after.0, b"new exe");
-        assert_eq!(after.1, original);
-        assert!(log.iter().any(|l| l.contains("VODKA bridge skipped")));
+        let result = install(&m, &files, &exe);
+        let after = fs::read(&exe).unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        result.unwrap();
+        assert_eq!(after, b"new exe");
     }
 }

@@ -208,12 +208,11 @@ gameOn:"اللعبة شغالة",gameOff:"اللعبة مغلقة",inServer:"م�
 upAvail:v=>`الإصدار ${v} جاهز للتنزيل`,upNow:"تحديث الآن",upGet:(v,p)=>`تنزيل الإصدار ${v}: ‏${p}%`,
 upRestart:v=>`تم تركيب الإصدار ${v}. أعد تشغيل اللانشر ليعمل.`,restart:"إعادة التشغيل",upLatest:"عندك آخر إصدار",
 upCheck:"فحص التحديثات",upChecking:"جاري فحص التحديثات",upFail:"تعذر التحديث",
-modsOff:"خيار تعطيل المودات مفعّل في إعدادات VODKA، فلن تتصل اللعبة بأي سيرفر. أوقفه من إعدادات VODKA.",
 noGame:"ما لقيت VODKA ولا ملفات اللعبة. حدد مجلد اللعبة.",chooseFolder:"تحديد المجلد",
 noBridge:"ملف rfo_bridge.dll غير موجود بجانب اللانشر. نزّل النسخة كاملة من جديد.",
 joining:"جاري الدخول",s_server:"فحص السيرفر",s_files:"تجهيز الملفات",s_game:"تشغيل اللعبة",s_connect:"الاتصال بالسيرفر",
 pressPlay:"اللعبة تشتغل لحالها. لو ما بدأت، اضغط Play في نافذة VODKA",waitGame:"ينتظر اللعبة تكمل التحميل",
-slow:"أخذ وقت أطول من المعتاد. لو اللعبة وصلت للعالم وما اتصلت، تأكد إن المودات مفعّلة في VODKA.",
+slow:"أخذ وقت أطول من المعتاد. لو اللعبة وصلت للعالم وما اتصلت، انسخ تقرير المشكلة من الإعدادات.",
 cancel:"إلغاء",close:"إغلاق",retry:"إعادة المحاولة",
 inGame:n=>`أنت داخل ${n}`,lost:"انقطع الاتصال، واللعبة تحاول ترجع",
 linkTitle:"دعوة لسيرفر",linkAsk:"وصلتك دعوة لهذا السيرفر. تدخل؟",later:"ليس الآن",
@@ -247,7 +246,8 @@ E07:["السيرفر ممتلئ","جرّب بعد شوي."],
 E08:["اللعبة شغالة الآن","أغلقها أولًا. الدخول لسيرفر يحتاج تشغيل جديد."],
 E09:["نافذة VODKA أُغلقت","حاول مرة ثانية واضغط Play داخل VODKA."],
 E10:["السيرفر رفض دخولك","السبب من السيرفر:"],
-E11:["اللعبة أُغلقت قبل الاتصال","لو تكررت، انسخ تقرير المشكلة من الإعدادات."]}},
+E11:["اللعبة أُغلقت قبل الاتصال","لو تكررت، انسخ تقرير المشكلة من الإعدادات."],
+E12:["نافذة VODKA مفتوحة","أغلقها وحاول مرة ثانية. اللانشر يشغّل اللعبة بنفسه."]}},
 en:{
 play:"Home",servers:"Servers",host:"My server",settings:"Settings",log:"Log",
 directHint:"Type a server address or paste an invite link",connect:"Connect",lastServer:"Last server",
@@ -264,12 +264,11 @@ gameOn:"Game running",gameOff:"Game closed",inServer:"In a server",notInServer:"
 upAvail:v=>`Version ${v} is available`,upNow:"Update now",upGet:(v,p)=>`Downloading ${v}: ${p}%`,
 upRestart:v=>`Version ${v} is installed. Restart the launcher to use it.`,restart:"Restart",upLatest:"Up to date",
 upCheck:"Check for updates",upChecking:"Checking for updates",upFail:"Update failed",
-modsOff:"Native mods are switched off in VODKA's settings, so the game cannot connect to any server. Switch them on in VODKA.",
 noGame:"Neither VODKA nor the game files were found. Choose the game folder.",chooseFolder:"Choose folder",
 noBridge:"rfo_bridge.dll is missing next to the launcher. Download the full package again.",
 joining:"Joining",s_server:"Check the server",s_files:"Prepare files",s_game:"Start the game",s_connect:"Connect to the server",
 pressPlay:"The game starts by itself. If it does not, press Play in the VODKA window",waitGame:"Waiting for the game to finish loading",
-slow:"This is taking longer than usual. If the game reached the world without connecting, check that native mods are on in VODKA.",
+slow:"This is taking longer than usual. If the game reached the world without connecting, copy the problem report from Settings.",
 cancel:"Cancel",close:"Close",retry:"Try again",
 inGame:n=>`You are in ${n}`,lost:"Connection lost. The game is reconnecting.",
 linkTitle:"Server invite",linkAsk:"You were invited to this server. Join?",later:"Not now",
@@ -303,7 +302,8 @@ E07:["The server is full","Try again later."],
 E08:["The game is already running","Close it first. Joining a server needs a fresh start."],
 E09:["The VODKA window was closed","Try again and press Play in VODKA."],
 E10:["The server refused you","The server's reason:"],
-E11:["The game closed before connecting","If it happens again, copy the problem report from Settings."]}}
+E11:["The game closed before connecting","If it happens again, copy the problem report from Settings."],
+E12:["The VODKA window is open","Close it and try again. The launcher starts the game itself."]}}
 };
 const ICON={
 play:"M8 5v14l11-7z",heart:"M12 20s-7.5-4.6-7.5-10A4.2 4.2 0 0 1 12 7.4 4.2 4.2 0 0 1 19.5 10c0 5.4-7.5 10-7.5 10z",
@@ -433,7 +433,6 @@ function notes(){
     out.push(h("div",{class:"note "+(j.slow?"warn":"")},h("i",{class:"dot "+(j.slow?"wait":"on")}),h("div",{class:"grow"},j.slow?t("lost"):t("inGame")(s?nameOf(s):j.addr))))}
   out.push(updateNote());
   if(!g.bridge_file)out.push(h("div",{class:"note warn"},t("noBridge")));
-  if(g.vodka&&g.mods_off)out.push(h("div",{class:"note warn"},t("modsOff")));
   if(!g.vodka&&!g.found)out.push(h("div",{class:"note warn"},h("div",{class:"grow"},t("noGame")),btn(t("chooseFolder"),()=>send({cmd:"pick_folder"}))));
   return out;
 }
