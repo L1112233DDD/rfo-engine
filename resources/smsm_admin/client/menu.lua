@@ -240,6 +240,11 @@ rfo.on_net("smsm:access_result", function(res)
     end
 end)
 
+-- For the pause menu's own row.
+_G._rfo_open_admin = function()
+    rfo.emit_server("smsm:check_access", "toggle")
+end
+
 local function current_list_len()
     local cat = ensure_catalog()
     local peers = rfo.get_peers()
@@ -570,12 +575,9 @@ local function draw_menu(st)
     local left = mx + T.pad
 
     local ping = (rfo.get_ping and rfo.get_ping()) or 0
-    T.panel(mx, my, mw, 0.062)
-    T.text("قائمة إدارة SMSM", right, my + 0.010, T.size.title, C.title, 2)
-    T.text(string.format("سيرفر ميلانو • البنق: %d ms", ping), right, my + 0.040, T.size.small, C.muted, 2)
-    T.text("مشرف", left, my + 0.022, T.size.body, C.ok, 0)
+    T.head(mx, my, mw, "قائمة الإدارة", string.format("مشرف • البنق: %d ms", ping), C.ok)
 
-    local ty = my + 0.062 + T.gap
+    local ty = my + T.head_h + T.gap
     ui.draw_rect(mx, ty, mw, 0.034, C.header)
     local tab_w = mw / NUM_TABS
     for i = 1, NUM_TABS do
@@ -658,6 +660,8 @@ rfo.on_tick(function()
     end
 
     local pressed = poll_keys()
+
+    T.admin_open = state.open
 
     -- The character selector owns the screen and the arrow keys while it is open.
     if T.selector_open then

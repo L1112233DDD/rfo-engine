@@ -40,7 +40,7 @@ rfo.on_tick(function()
         elseif live_p <= 145 then
             quality, kind = "اتصال مستقر", "warn"
         end
-        T.toast("welcome", "متصل بسيرفر RFO ميلانو الأوروبي", kind, banner_until_ms - now,
+        T.toast("welcome", "أهلاً بك في SMSM", kind, banner_until_ms - now,
             string.format("%s • البنق: %d ms", quality, live_p))
     end
 end)

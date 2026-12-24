@@ -225,6 +225,13 @@ fn register_client_api(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
     rfo.set(
+        "leave_game",
+        lua.create_function(|_, ()| {
+            crate::screen::leave_game();
+            Ok(())
+        })?,
+    )?;
+    rfo.set(
         "get_role",
         lua.create_function(|_, ()| Ok(crate::current_role()))?,
     )?;
@@ -349,6 +356,7 @@ fn register_client_api(lua: &Lua) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
+    input.set("open_game_menu", lua.create_function(|_, ()| Ok(crate::screen::open_game_menu()))?)?;
     globals.set("input", input)?;
 
     // 4. game.* (Verified GTA VI Scarlett 128-bit Ped/Vehicle Native & ViceHook API)

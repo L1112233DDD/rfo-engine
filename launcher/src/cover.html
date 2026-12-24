@@ -1,0 +1,40 @@
+<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<style>
+*{box-sizing:border-box;margin:0}
+html,body{height:100%;overflow:hidden;background:#120d1c;color:#f6efe9;cursor:default;user-select:none;font-family:"Segoe UI",Tahoma,sans-serif}
+body{background:linear-gradient(#120d1c 0 30%,#3a1a3f 58%,#a33a4c 78%,#f0915a 92%)}
+.sun{position:absolute;left:50%;bottom:-6vh;width:52vh;height:52vh;margin-left:-26vh;border-radius:50%;background:linear-gradient(#ffd98a,#ff7f5c 62%,#d9486a);opacity:.9}
+svg{position:absolute;left:0;bottom:0;width:100%;height:34vh;fill:#120d1c}
+.mark{position:absolute;inset:0 0 24vh;display:grid;place-content:center;text-align:center;direction:ltr}
+h1{font:700 min(31vh,19vw)/.86 Bahnschrift,"Segoe UI Black",Impact,sans-serif;font-stretch:75%;letter-spacing:-.015em;color:#fff8ee;text-shadow:0 .035em 0 #120d1c}
+.mark p{margin-top:2.4vh;font:600 2.5vh Bahnschrift,"Segoe UI",sans-serif;letter-spacing:.62em;padding-left:.62em;color:#ffd98a}
+.foot{position:absolute;inset:auto 5vw 6vh;display:flex;justify-content:space-between;align-items:end;gap:4vw}
+.server{font-size:3.2vh;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:52vw;unicode-bidi:plaintext}
+.stage{margin-top:.5vh;font-size:2vh;color:#e9cfc9}
+.hint{font-size:1.75vh;color:#e9cfc9;text-align:end;max-width:34vw;line-height:1.6;opacity:0;transition:opacity .6s}
+.hint.on{opacity:1}
+.bar{position:absolute;inset:auto 0 0;height:.7vh;background:#2b1a33;overflow:hidden;direction:ltr}
+.bar i{display:block;width:28%;height:100%;background:linear-gradient(90deg,#d9486a,#ffd98a);animation:go 2.2s cubic-bezier(.6,.1,.4,.9) infinite}
+@keyframes go{from{transform:translateX(-100%)}to{transform:translateX(460%)}}
+@media(prefers-reduced-motion:reduce){.bar i{animation-duration:7s}}
+</style>
+<div class="sun"></div>
+<svg viewBox="0 0 1600 340" preserveAspectRatio="xMidYMax slice" aria-hidden="true">
+<path d="M0 340V232h70v-46h84v70h52V150h38v-26h44v26h30v98h64v-62h92v84h58v-34h76v52h96v-20h120v26h150v-34h84v-60h66v44h40V132h34V98h42v34h34v128h60v-76h88v52h54v-90h124v196z"/>
+<g id="p"><path d="M318 340c8-70 6-120-8-176l10-3c18 58 22 112 16 179z"/><path d="M314 164c-34-26-70-24-98 4 32-12 62-12 98-4zm0 0c-46-6-74 16-86 52 24-26 50-42 86-52zm0 0c-14-36-44-54-82-48 34 8 58 22 82 48zm0 0c8-36 38-58 76-52-34 10-54 26-76 52zm0 0c38-20 74-12 96 20-30-16-60-22-96-20zm0 0c42 4 64 30 70 66-20-30-40-50-70-66z"/></g>
+<use href="#p" x="905"/><use href="#p" transform="translate(-100 88) scale(.74)"/><use href="#p" transform="translate(1140 62) scale(.82)"/>
+</svg>
+<div class="mark"><h1>SMSM</h1><p>LAUNCHER</p></div>
+<div class="foot"><div><div class="server" id="server"></div><div class="stage" id="stage"></div></div><div class="hint" id="hint"></div></div>
+<div class="bar"><i></i></div>
+<script>
+const T={ar:{game:"نشغّل اللعبة",connect:"نجهّز العالم",in_game:"أهلاً بك",hint:"أول تشغيل بعد التحديث يأخذ وقت أطول. اضغط Esc لو تبي تشوف شاشة اللعبة."},
+en:{game:"Starting the game",connect:"Preparing the world",in_game:"Welcome",hint:"The first start after an update takes longer. Press Esc to see the game's own screen."}};
+const $=id=>document.getElementById(id);let timer;
+chrome.webview.addEventListener("message",e=>{const m=e.data,l=(m.lang||navigator.language).startsWith("ar")?"ar":"en";
+document.documentElement.lang=l;document.documentElement.dir=l==="ar"?"rtl":"ltr";
+$("server").textContent=m.server;$("stage").textContent=T[l][m.stage]||"";$("hint").textContent=T[l].hint;
+timer??=setTimeout(()=>$("hint").classList.add("on"),60000)});
+chrome.webview.postMessage("ready");
+</script></html>

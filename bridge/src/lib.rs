@@ -5,6 +5,8 @@ mod clothing;
 mod diag;
 mod logic;
 mod outfit;
+mod screen;
+mod voice;
 mod watch;
 
 use logic::{
@@ -108,6 +110,11 @@ mod natives {
     pub const GET_WAYPOINT_COORDS: u64 = 0x3c08_78c4_d64c_f2f8;
     pub const GET_PLAYER_INDEX: u64 = 0x26a8_372b_b81c_7a4f;
     pub const CHANGE_PLAYER_TO_PED: u64 = 0x0ab7_68c9_0340_657c;
+    // natives-gta6-merged.json (AUDIO), in ViceHook.dll's name table as (entity, int); the game's
+    // scripts call it with 32-bit voice hashes, Hash("jason") and Hash("lucia") among them.
+    pub const SET_AMBIENT_VOICE_NAME: u64 = 0x86d4_6eae_7127_a875;
+    // handlers.tsv + ViceHook natives.h, (ped, bool); a per-ped flag, read at handler rva 0x4BF8C90.
+    pub const SET_IS_SCRIPTED_SPEECH_DISABLED: u64 = 0x1cee_af1d_4d21_c514;
     pub const SET_ENTITY_AS_MISSION_ENTITY: u64 = 0xf7d1_a791_23e6_3d77;
     pub const PLACE_ENTITY_ON_GROUND_PROPERLY: u64 = 0x6188_d2d6_6a78_6ec4;
     pub const IS_PED_WALKING: u64 = 0xd464_f8e5_21b3_e7b4;
@@ -911,6 +918,9 @@ pub(crate) mod vicehook {
 
     pub fn lua_block_key(vk: i32) {
         let _at = crate::watch::mark("lua_block_key");
+        if crate::screen::game_menu_wanted(vk) {
+            return;
+        }
         if let Some(api) = API.get() {
             if let Some(f) = api.block_game_key {
                 unsafe { f(vk) };
@@ -1189,6 +1199,90 @@ pub(crate) mod vicehook {
     static VHOOK_CATALOG_32_TO_64: OnceLock<Mutex<HashMap<u32, u64>>> = OnceLock::new();
     static LOCAL_MODEL_64_HINT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static LOCAL_CUSTOM_PED: Mutex<([u64; 2], u64)> = Mutex::new(([0, 0], 0));
+    /// The voice of the ped the player chose.
+    #[derive(Clone, Copy, Default)]
+    struct LocalVoice {
+        ped: [u64; 2],
+        /// The voice it should speak with, 0 while the game has not picked one for it.
+        own: u32,
+        story: bool,
+        seen: crate::voice::Voice,
+    }
+    static LOCAL_VOICE: Mutex<LocalVoice> = Mutex::new(LocalVoice {
+        ped: [0, 0],
+        own: 0,
+        story: true,
+        seen: crate::voice::Voice { voice: 0, group: 0, story_lines_off: false },
+    });
+
+    unsafe fn ped_voice(api: &Api, ped: [u64; 2]) -> Option<crate::voice::Voice> {
+        crate::voice::read_voice(api.get_game_base.map_or(0, |f| f() as usize), ped)
+    }
+
+    unsafe fn set_ped_voice(api: &Api, ped: [u64; 2], voice: u32) {
+        if (api.native_exists)(natives::SET_AMBIENT_VOICE_NAME) {
+            (api.native_init)(natives::SET_AMBIENT_VOICE_NAME);
+            push_all(api, &[ped[0], ped[1], u64::from(voice)]);
+            (api.native_call)();
+        }
+    }
+
+    /// The game's scripts give the player's written lines to Lucia whenever the player is not Jason,
+    /// and those lines were only recorded by the story characters. Anyone else stays out of them and
+    /// keeps the everyday speech of their own voice.
+    unsafe fn silence_story_lines(api: &Api, ped: [u64; 2]) {
+        if has_native(api, natives::SET_IS_SCRIPTED_SPEECH_DISABLED, "SET_IS_SCRIPTED_SPEECH_DISABLED") {
+            (api.native_init)(natives::SET_IS_SCRIPTED_SPEECH_DISABLED);
+            push_all(api, &[ped[0], ped[1], 1]);
+            (api.native_call)();
+        }
+    }
+
+    /// The voice a character speaks with. `spawned` is what the game gave the ped when it made it.
+    fn own_voice(model_hash64: u64, spawned: u32) -> u32 {
+        match model_hash64 {
+            MODEL_JASON => joaat(b"jason"),
+            MODEL_LUCIA => joaat(b"lucia"),
+            _ if is_story_voice(spawned) => 0,
+            _ => spawned,
+        }
+    }
+
+    fn is_story_voice(voice: u32) -> bool {
+        voice == joaat(b"jason") || voice == joaat(b"lucia")
+    }
+
+    /// Keeps the chosen character on its own voice. The game picks a voice when a ped first speaks,
+    /// so one that shows up later is adopted, unless it is a story character's.
+    unsafe fn keep_voice(api: &Api, ped: [u64; 2]) {
+        let Ok(mut local) = LOCAL_VOICE.lock() else { return };
+        if local.ped != ped {
+            return;
+        }
+        let Some(now) = ped_voice(api, ped) else { return };
+        if local.own == 0 && now.voice != 0 && !is_story_voice(now.voice) {
+            local.own = now.voice;
+        }
+        let wrong = local.own != 0 && now.voice != local.own;
+        if now != local.seen {
+            log_line(&format!(
+                "voice: 0x{:08X} group 0x{:08X} -> 0x{:08X} group 0x{:08X}, own 0x{:08X}, story lines off: {}",
+                local.seen.voice, local.seen.group, now.voice, now.group, local.own, now.story_lines_off
+            ));
+        }
+        local.seen = now;
+        if wrong {
+            set_ped_voice(api, ped, local.own);
+        }
+        // Scripts switch their own lines back on for the player.
+        let story_lines = !local.story && !now.story_lines_off;
+        if story_lines {
+            silence_story_lines(api, ped);
+        }
+        if wrong || story_lines {
+            local.seen = ped_voice(api, ped).unwrap_or(now);
+        }
+    }
 
     fn vhook_catalog_map() -> &'static Mutex<HashMap<u32, u64>> {
         VHOOK_CATALOG_32_TO_64.get_or_init(|| Mutex::new(HashMap::new()))
@@ -1399,6 +1493,9 @@ pub(crate) mod vicehook {
             }
             let pidx_ptr = call0(api, natives::GET_PLAYER_INDEX) as *const i32;
             let pidx = if !pidx_ptr.is_null() { (*pidx_ptr).max(0) as u64 } else { 0 };
+            // Read before the ped becomes the player's, so a voice given to the player is not taken for its own.
+            let spawned = ped_voice(api, new_ped).unwrap_or_default();
+            let own = own_voice(model_hash64, spawned.voice);
 
             (api.native_init)(natives::CHANGE_PLAYER_TO_PED);
             (api.native_push64)(pidx);
@@ -1427,6 +1524,22 @@ pub(crate) mod vicehook {
                     old_was_ours = g.0 == old_ped;
                     *g = (new_ped, model_hash64);
                 }
+                let as_player = ped_voice(api, new_ped).unwrap_or_default();
+                if own != 0 && as_player.voice != own {
+                    set_ped_voice(api, new_ped, own);
+                }
+                let story = matches!(model_hash64, MODEL_JASON | MODEL_LUCIA);
+                if !story {
+                    silence_story_lines(api, new_ped);
+                }
+                let seen = ped_voice(api, new_ped).unwrap_or_default();
+                if let Ok(mut g) = LOCAL_VOICE.lock() {
+                    *g = LocalVoice { ped: new_ped, own, story, seen };
+                }
+                log_line(&format!(
+                    "voice of 0x{model_hash64:016X}: spawned 0x{:08X} group 0x{:08X}, as player 0x{:08X} group 0x{:08X}, now 0x{:08X}, story lines off: {}",
+                    spawned.voice, spawned.group, as_player.voice, as_player.group, seen.voice, seen.story_lines_off
+                ));
                 // The story character is never deleted, only peds this bridge spawned.
                 if old_ped != new_ped
                     && !(old_was_ours && delete_spawned(api, old_ped, natives::DELETE_PED))
@@ -1959,6 +2072,7 @@ pub(crate) mod vicehook {
     }
 
     const DEFERRED_CAP: usize = 16;
+    const VOICE_CHECK_MS: u64 = 1000;
     static DEFERRED: Mutex<VecDeque<Deferred>> = Mutex::new(VecDeque::new());
 
     fn defer(call: Deferred) -> bool {
@@ -5098,6 +5212,7 @@ pub(crate) mod vicehook {
         let mut sampler = LocalSampler::new();
         let mut seen_epoch = SESSION_EPOCH.load(Ordering::Acquire);
         let mut shot_latch = ShotLatch::default();
+        let mut next_voice_ms = 0u64;
         let mut diag_due = Cadence::default();
         let mut clothes = crate::clothing::ClothingSync::default();
         crate::watch::start(log_line);
@@ -5206,6 +5321,10 @@ pub(crate) mod vicehook {
                     (ped, ped.is_some_and(|c| call_ped_bool_handle(api, c, natives::IS_PED_SHOOTING)))
                 });
                 let shot_held = shot_latch.update(now_ms(), shooting_now);
+                if let Some(ped) = my_ped.filter(|_| now_ms() >= next_voice_ms) {
+                    next_voice_ms = now_ms() + VOICE_CHECK_MS;
+                    timed("voice", || keep_voice(api, ped));
+                }
 
                 // 3. Per-frame ped/vehicle telemetry (tiered), then queued actions
                 let now = now_ms();

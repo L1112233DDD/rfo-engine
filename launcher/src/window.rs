@@ -1,7 +1,7 @@
 //! The window and the WebView2 page in it. Runs on the main thread.
 
 use crate::app::{data_dir, App, Ask};
-use crate::links;
+use crate::{cover, links};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -59,6 +59,7 @@ struct Ui {
     app: Arc<App>,
     controller: Option<ICoreWebView2Controller>,
     webview: Option<ICoreWebView2>,
+    env: Option<ICoreWebView2Environment>,
     page_ready: bool,
 }
 
@@ -81,7 +82,7 @@ pub fn run(app: Arc<App>) -> Result<()> {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let hwnd = create_window(background(&app))?;
-        UI.with(|u| *u.borrow_mut() = Some(Ui { app: app.clone(), controller: None, webview: None, page_ready: false }));
+        UI.with(|u| *u.borrow_mut() = Some(Ui { app: app.clone(), controller: None, webview: None, env: None, page_ready: false }));
         let _ = ShowWindow(hwnd, SW_SHOW);
         create_page(hwnd, &app)?;
         WINDOW.store(hwnd.0 as isize, Ordering::Release);
@@ -204,6 +205,7 @@ unsafe fn create_page(hwnd: HWND, app: &Arc<App>) -> Result<()> {
         c.ok_or_else(|| windows::core::Error::from(E_POINTER))?
     };
     page_color(&controller, background(app))?;
+    with_ui(|ui| ui.env = Some(env.clone()));
     let wv = controller.CoreWebView2()?;
 
     let settings = wv.Settings()?;
@@ -347,6 +349,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     match msg {
         WM_WAKE => {
             deliver(hwnd);
+            if let Some((app, Some(env))) = with_ui(|ui| (ui.app.clone(), ui.env.clone())) {
+                cover::update(&app, hwnd, &env);
+            }
             LRESULT(0)
         }
         // The page draws the title bar; the other three edges stay with Windows.
@@ -426,6 +431,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_DESTROY => {
             WINDOW.store(0, Ordering::Release);
+            cover::close();
             if let Some(controller) = with_ui(|ui| ui.controller.take()).flatten() {
                 let _ = controller.Close();
             }

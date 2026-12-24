@@ -2,6 +2,7 @@
 
 mod app;
 mod config;
+mod cover;
 mod game;
 mod hosting;
 mod join;

@@ -21,7 +21,7 @@ client_scripts = ["client/main.lua"]
 
 ## Shared UI kit (`00_ui_kit`)
 All client scripts share one Lua state and load in folder-name order. `00_ui_kit` loads first and defines `rfo_ui`
-(palette, spacing, bidi-safe `text`, `panel`, `row`, `page`, `hints`, `toast`). Draw Arabic text with `rfo_ui.text`, not `ui.draw_text`.
+(palette, spacing, bidi-safe `text`, `panel`, `head`, `row`, `page`, `hints`, `toast`). Draw Arabic text with `rfo_ui.text`, not `ui.draw_text`.
 
 ## Server-Side Lua 5.4 API (`rfo.side == "server"`)
 - `rfo.log(msg)`
@@ -44,6 +44,7 @@ All client scripts share one Lua state and load in folder-name order. `00_ui_kit
   - `rfo.log(msg)`
   - `rfo.get_role() -> string`
   - `rfo.is_connected() -> boolean`
+  - `rfo.leave_game()` *(ends the game)*
   - `rfo.emit_server(event, payload)`
   - `rfo.on_net(event, function(payload) ... end)`
   - `rfo.on_tick(function() ... end)` *(runs every frame on ViceHook script fiber)*
@@ -55,6 +56,7 @@ All client scripts share one Lua state and load in folder-name order. `00_ui_kit
   - `input.is_focused() -> boolean`
   - `input.is_key_down(vk) -> boolean`
   - `input.block_key(vk)`
+  - `input.open_game_menu() -> boolean` *(presses the game's own pause key; Esc cannot be blocked while it does)*
 - **GTA VI Game Natives (`game.*`)**:
   - `game.state() -> { valid, x, y, z, heading, health, max_health, in_vehicle, aiming, dead }`
   - `game.catalog() -> { weapon_cats = {...}, vehicle_cats = {...} }`

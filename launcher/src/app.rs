@@ -239,6 +239,18 @@ impl App {
         out
     }
 
+    /// What the loading screen shows, while the game starts and until the player is in the world.
+    pub fn loading(&self) -> Option<Value> {
+        let g = self.lock();
+        let j = g.joining.as_ref().filter(|j| j.failure.is_none() && matches!(j.stage, Stage::Game | Stage::Connect))?;
+        let name = g.live.get(&j.addr).and_then(|l| l.info.as_ref()).map(|i| i.name.clone()).filter(|n| !n.is_empty());
+        Some(json!({ "lang": g.prefs.lang, "stage": j.stage, "server": name.unwrap_or_else(|| j.addr.clone()) }))
+    }
+
+    pub fn in_world(&self) -> bool {
+        self.lock().joining.as_ref().is_some_and(|j| j.failure.is_none() && j.stage == Stage::InGame)
+    }
+
     pub fn log(&self, line: impl Into<String>) {
         use std::io::Write;
         let line = line.into();

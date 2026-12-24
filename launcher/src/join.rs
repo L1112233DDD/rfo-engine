@@ -31,6 +31,8 @@ impl Failure {
 #[serde(default)]
 pub struct BridgeStatus {
     pub connected: bool,
+    /// The player's character is in the world.
+    pub active: bool,
     /// Absent before 0.2.7.
     pub rejected: String,
 }
@@ -109,7 +111,7 @@ fn steps(rig: &mut dyn Rig) -> Result<End, Failure> {
         waited = 0;
         loop {
             match rig.bridge() {
-                Some(b) if b.connected => break 'game,
+                Some(b) if b.connected && b.active => break 'game,
                 Some(b) if !b.rejected.is_empty() => return Err(Failure::new("E10", b.rejected)),
                 answer => answered |= answer.is_some(),
             }
@@ -179,7 +181,7 @@ mod tests {
                 ends_at: 100,
                 starter_until: u32::MAX,
                 cancel_at: u32::MAX,
-                bridge: |t| (t >= 40).then(|| BridgeStatus { connected: true, ..Default::default() }),
+                bridge: |t| (t >= 40).then(|| BridgeStatus { connected: true, active: t >= 45, ..Default::default() }),
                 seen: Default::default(),
                 calls: vec![],
             }
@@ -231,6 +233,14 @@ mod tests {
         assert_eq!(rig.calls, ["install", "start"]);
         let stages: Vec<_> = rig.seen.borrow().iter().map(|s| s.0).collect();
         assert_eq!(stages, [Stage::Server, Stage::Files, Stage::Game, Stage::Connect, Stage::InGame]);
+    }
+
+    #[test]
+    fn a_connected_game_that_still_loads_is_not_in_the_world() {
+        let loading: fn(u32) -> Option<BridgeStatus> = |_| Some(BridgeStatus { connected: true, ..Default::default() });
+        let mut rig = Fake { bridge: loading, cancel_at: 60, ..Fake::default() };
+        assert_eq!(run(&mut rig), End::Cancelled);
+        assert_eq!(rig.seen.borrow().last(), Some(&(Stage::Connect, false)));
     }
 
     #[test]
@@ -286,7 +296,7 @@ mod tests {
         assert!(rig.seen.borrow().contains(&(Stage::Connect, true)));
 
         let flaky: fn(u32) -> Option<BridgeStatus> =
-            |t| Some(BridgeStatus { connected: !(50..60).contains(&t), ..Default::default() });
+            |t| Some(BridgeStatus { connected: !(50..60).contains(&t), active: true, ..Default::default() });
         let mut rig = Fake { bridge: flaky, ..Fake::default() };
         assert_eq!(run(&mut rig), End::Left);
         let tail = rig.seen.borrow()[4..].to_vec();

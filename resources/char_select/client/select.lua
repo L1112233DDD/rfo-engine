@@ -51,8 +51,8 @@ local POLL_KEYS = {
 
 -- Verified GTA VI 64-bit MurmurHash3 Ped Models
 local CHARACTERS = {
-    { name = "جيسون (Jason - بطل القصة)",      badge = "قصة ١٠٠٪", story = true,  hash = "0xFBF1DAE41545B75D" },
-    { name = "لوسيا (Lucia - بطلة القصة)",     badge = "قصة ١٠٠٪", story = true,  hash = "0x6B13B6B43F959856" },
+    { name = "جيسون (Jason - بطل القصة)",      badge = "قصة 100%", story = true,  hash = "0xFBF1DAE41545B75D" },
+    { name = "لوسيا (Lucia - بطلة القصة)",     badge = "قصة 100%", story = true,  hash = "0x6B13B6B43F959856" },
     { name = "ضابط شرطة فايس سيتي",            badge = "شرطة",     story = false, hash = "0xB6A8EC0EA3E41801" },
     { name = "شرطية دورية ليونيدا",            badge = "شرطة",     story = false, hash = "0x2F9BB2C2BF20D0C8" },
     { name = "نائب الشريف جيوردانو",           badge = "قانون",    story = false, hash = "0x3544D53F5E91B166" },
@@ -207,19 +207,19 @@ local function draw_selector()
 
     -- Left panel only, so the live 3D character stays visible on the right.
     if ui.draw_blur then
-        ui.draw_blur(mx, 0.030, mw, 0.900, 0.45, 0x0B0E17D0)
+        local spawn_h = ui_state.is_prespawn and (0.056 + T.gap) or 0
+        local h = T.head_h + T.gap + spawn_h + PER_PAGE * T.row_h + 0.028 + T.gap + 0.096
+        ui.draw_blur(mx, 0.030, mw, h, 0.45, 0x120D1CD0)
     end
 
-    T.panel(mx, 0.030, mw, 0.068)
     local title = ui_state.is_prespawn and "اختيار الشخصية قبل الرسبون" or "تغيير الشخصية المزامنة"
-    T.text(title, right, 0.040, T.size.title, C.title, 2)
     local ping = (rfo.get_ping and rfo.get_ping()) or 0
     local sub = (ping > 0)
-        and string.format("سيرفر ميلانو الأوروبي • البنق: %d ms", ping)
+        and string.format("يراها كل أصدقائك • البنق: %d ms", ping)
         or "تظهر شخصيتك المختارة لجميع أصدقائك"
-    T.text(sub, right, 0.072, T.size.small, C.ok, 2)
+    T.head(mx, 0.030, mw, title, sub, C.ok)
 
-    local y = 0.098 + T.gap
+    local y = 0.030 + T.head_h + T.gap
     if ui_state.is_prespawn then
         ui.draw_rect(mx, y, mw, 0.056, C.header)
         T.text("موقع الرسبون", right, y + 0.006, T.size.small, C.muted, 2)

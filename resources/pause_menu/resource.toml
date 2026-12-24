@@ -1,0 +1,4 @@
+name = "pause_menu"
+description = "SMSM pause menu on Esc, in place of the game's own"
+server_scripts = []
+client_scripts = ["client/pause.lua"]

@@ -978,6 +978,127 @@ mod tests {
         exec(&coop_client(), script).unwrap();
     }
 
+    /// The real menu look, character selector, pause menu and admin menu in one state, in load order.
+    /// `frame(keys...)` runs one frame with those keys held; `texts` and `blocked` are that frame's.
+    fn menu_client() -> Lua {
+        let lua = sandboxed_lua().unwrap();
+        exec(
+            &lua,
+            r#"
+            local noop = function() return 0 end
+            local stub = setmetatable({}, { __index = function() return noop end })
+            clock, held, blocked, texts, ticks, net, calls, role = 100000, {}, {}, {}, {}, {}, {}, "player"
+            rfo = {
+                side = "client",
+                now_ms = function() return clock end,
+                is_connected = function() return true end,
+                get_role = function() return role end,
+                get_ping = function() return 40 end,
+                get_peers = function() return { { name = "Friend", ping_ms = 30, x = 1, y = 1, z = 1 } } end,
+                log = noop,
+                on_net = function(ev, f) net[ev] = f end,
+                on_tick = function(f) ticks[#ticks + 1] = f end,
+                emit_server = function(ev, pl) calls[#calls + 1] = ev end,
+                leave_game = function() calls[#calls + 1] = "leave" end,
+            }
+            ui = setmetatable({ draw_text = function(s) texts[#texts + 1] = s end }, { __index = function() return noop end })
+            input = {
+                is_focused = function() return true end,
+                is_key_down = function(vk) return held[vk] == true end,
+                block_key = function(vk) blocked[vk] = true end,
+                open_game_menu = function() calls[#calls + 1] = "game_menu" return true end,
+            }
+            valid = true
+            game = setmetatable({
+                state = function() return { valid = valid, x = 9, y = 9, z = 9, health = 100 } end,
+                catalog = function() return { weapon_cats = {}, vehicle_cats = {} } end,
+                set_player_model = function() return true end,
+                get_player_model = function() return "" end,
+            }, { __index = function() return noop end })
+            money = stub
+            function frame(...)
+                clock, held, blocked, texts = clock + 33, {}, {}, {}
+                for _, vk in ipairs({ ... }) do held[vk] = true end
+                for _, f in ipairs(ticks) do f() end
+            end
+            function tap(vk) frame(vk) frame() end
+            function shows(what)
+                for _, s in ipairs(texts) do if s:find(what, 1, true) then return true end end
+                return false
+            end
+            function called(what)
+                for _, c in ipairs(calls) do if c == what then return true end end
+                return false
+            end
+            ESC, UP, DOWN, ENTER, F8, F9 = 0x1B, 0x26, 0x28, 0x0D, 0x77, 0x78
+            PAUSE, SELECTOR = "قائمة الإيقاف", "الشخصية"
+            "#,
+        )
+        .unwrap();
+        for script in ["00_ui_kit/client/kit", "char_select/client/select", "pause_menu/client/pause", "smsm_admin/client/menu"] {
+            let path = format!("{}/../resources/{script}.lua", env!("CARGO_MANIFEST_DIR"));
+            exec(&lua, &fs::read_to_string(path).unwrap()).unwrap();
+        }
+        lua
+    }
+
+    #[test]
+    fn esc_opens_the_smsm_menu_and_never_reaches_the_game() {
+        let script = r#"
+            frame()                                   -- the selector opens by itself on entering the world
+            assert(blocked[ESC] and not shows(PAUSE))
+            frame() tap(ESC)
+            assert(blocked[ESC] and not shows(PAUSE), "Esc under the selector must do nothing")
+            tap(ENTER)                                -- character confirmed
+            frame()
+            tap(ESC)
+            assert(shows(PAUSE) and shows("Friend") and blocked[ESC] and blocked[ENTER])
+            tap(ESC)
+            assert(not shows(PAUSE) and blocked[ESC] and not blocked[ENTER])
+            valid = false frame()
+            assert(not blocked[ESC], "a loading game keeps its own Esc")
+        "#;
+        exec(&menu_client(), script).unwrap();
+    }
+
+    #[test]
+    fn pause_menu_rows_do_what_they_say() {
+        let script = r#"
+            frame() frame() tap(ENTER) frame()
+            local function open() frame() tap(ESC) assert(shows(PAUSE)) end
+            -- the game's own menu: Esc is handed over, and its echo does not reopen ours
+            open() tap(DOWN) tap(DOWN) tap(ENTER)
+            assert(called("game_menu") and not shows(PAUSE))
+            tap(ESC) assert(not shows(PAUSE))
+            clock = clock + 5000                      -- no frame ran while it was up
+            frame(ESC) frame(ESC) assert(not shows(PAUSE), "the Esc that closed the game's menu")
+            frame()
+            -- leaving asks twice
+            open() tap(UP) tap(ENTER) assert(not called("leave") and shows("متأكد"))
+            tap(UP) assert(not shows("متأكد"))
+            tap(DOWN) tap(ENTER) tap(ENTER) assert(called("leave"))
+            -- change of character
+            open() tap(DOWN) tap(ENTER) frame()
+            assert(shows(SELECTOR) and not shows(PAUSE))
+        "#;
+        exec(&menu_client(), script).unwrap();
+    }
+
+    #[test]
+    fn esc_closes_the_admin_menu_without_opening_the_pause_menu() {
+        let script = r#"
+            role = "admin"
+            frame() frame() tap(ENTER) frame()
+            tap(F8) frame()
+            assert(shows("قائمة الإدارة"))
+            frame(ESC) frame(ESC) frame(ESC) frame() frame()
+            assert(not shows("قائمة الإدارة") and not shows(PAUSE))
+            tap(ESC) assert(shows(PAUSE) and shows("قائمة الإدارة"))
+            tap(DOWN) tap(DOWN) tap(ENTER) assert(called("smsm:check_access"))
+        "#;
+        exec(&menu_client(), script).unwrap();
+    }
+
     #[test]
     fn all_server_resources_load_in_the_sandbox() {
         let (rt, _, _) = runtime();

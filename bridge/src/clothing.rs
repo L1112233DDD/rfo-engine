@@ -81,7 +81,7 @@ type FnIsBase = unsafe extern "system" fn(u32) -> u8;
 struct ScriptHandle([u64; 2]);
 
 /// A read that fails returns `None` instead of faulting.
-fn read<T: Copy + Default>(addr: usize) -> Option<T> {
+pub(crate) fn read<T: Copy + Default>(addr: usize) -> Option<T> {
     if addr < 0x1_0000 || addr >= 0x7FFF_FFFF_0000 {
         return None;
     }
@@ -102,7 +102,7 @@ fn read<T: Copy + Default>(addr: usize) -> Option<T> {
     (got == size).then_some(out)
 }
 
-struct Game {
+pub(crate) struct Game {
     base: usize,
     ped_data: FnPedData,
     handle_of: FnHandleOf,
@@ -117,7 +117,7 @@ struct Worn {
 }
 
 impl Game {
-    fn open(base: usize) -> Result<Self, String> {
+    pub(crate) fn open(base: usize) -> Result<Self, String> {
         let pe = read::<u32>(base + 0x3C).map(|o| base + o as usize).ok_or("image header unreadable")?;
         if read::<u32>(pe) != Some(0x0000_4550) {
             return Err("no PE header at the game base".into());
@@ -156,6 +156,20 @@ impl Game {
         }
     }
 
+    pub(crate) fn base(&self) -> usize {
+        self.base
+    }
+
+    pub(crate) fn in_image(&self, addr: usize) -> bool {
+        addr >= self.base && addr < self.base + IMAGE_SIZE as usize
+    }
+
+    /// The player's CPed*, when it is the ped behind `handle`.
+    pub(crate) unsafe fn local_ped(&self, handle: [u64; 2]) -> Option<usize> {
+        let ped = read::<usize>(self.base + LOCAL_PED).filter(|&p| p != 0)?;
+        (self.script_handle(ped) == handle).then_some(ped)
+    }
+
     unsafe fn script_handle(&self, ped: usize) -> [u64; 2] {
         let mut h = ScriptHandle([0; 2]);
         (self.handle_of)(ped, &mut h, 2);
@@ -181,7 +195,7 @@ impl Game {
     }
 
     /// The CPed* behind a script handle, by walking the pool.
-    unsafe fn find_ped(&self, handle: [u64; 2]) -> Result<Option<usize>, &'static str> {
+    pub(crate) unsafe fn find_ped(&self, handle: [u64; 2]) -> Result<Option<usize>, &'static str> {
         let (storage, elem, cap, flags, mask) = self.pool()?;
         for i in 0..cap {
             if !Self::slot_live(flags, mask, i) {

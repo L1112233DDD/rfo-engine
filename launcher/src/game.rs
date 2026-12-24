@@ -51,8 +51,12 @@ fn processes() -> Vec<(u32, String)> {
     out
 }
 
+pub fn is_game_process(name: &str) -> bool {
+    GAME_PROCESSES.contains(&name.to_ascii_lowercase().as_str())
+}
+
 pub fn is_running() -> bool {
-    processes().iter().any(|(_, n)| GAME_PROCESSES.contains(&n.as_str()))
+    processes().iter().any(|(_, n)| is_game_process(n))
 }
 
 pub fn vodka_launcher_open() -> bool {
@@ -200,6 +204,10 @@ pub fn start_vodka(play: &Path) -> Result<(), Failure> {
         .current_dir(play)
         // Without this VODKA loads the mods beside vodka.exe as well.
         .env("LARP_MODS_DIR_ONLY", "1")
+        // Its window is a WebView2 page too. With this launcher's folder it would hold that
+        // folder under other options, and the launcher could not open again (0x8007139F).
+        .env_remove("WEBVIEW2_USER_DATA_FOLDER")
+        .env_remove("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
         .spawn()
         .map(drop)
         .map_err(|e| Failure::new("E06", format!("{}: {e}", exe.display())))

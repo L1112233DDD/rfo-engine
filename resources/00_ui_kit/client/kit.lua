@@ -7,16 +7,16 @@ local T = {}
 _G.rfo_ui = T
 
 T.c = {
-    bg        = 0x0C0F17EE,
-    header    = 0x141926F6,
-    inset     = 0x1B2232F0,
-    line      = 0x2A3246FF,
-    text      = 0xEEF2F7FF,
-    muted     = 0x95A0B4FF,
-    title     = 0xF7E9C4FF,
-    accent    = 0xFF6B2BFF,
-    accent_bg = 0xFF6B2B38,
-    on_accent = 0x0C0E14FF,
+    bg        = 0x120D1CEE,
+    header    = 0x1E1430F6,
+    inset     = 0x2B1D40F0,
+    line      = 0x3B2A54FF,
+    text      = 0xF6EFF8FF,
+    muted     = 0xB09FC0FF,
+    title     = 0xFFE3B8FF,
+    accent    = 0xFF7F5CFF,
+    accent_bg = 0xFF7F5C38,
+    on_accent = 0x1A0F1EFF,
     ok        = 0x2ECC71FF,
     warn      = 0xF5D76EFF,
     danger    = 0xE74C3CFF,
@@ -68,15 +68,54 @@ function T.clip(s, chars)
     return s:sub(1, utf8.offset(s, chars + 1) - 1) .. "…"
 end
 
+-- The launcher's sunset, left to right.
+local SUNSET = { { 0xD9, 0x48, 0x6A }, { 0xFF, 0x7F, 0x5C }, { 0xFF, 0xD9, 0x8A } }
+local SUNSET_STEPS = 24
+local sunset = {}
+for i = 1, SUNSET_STEPS do
+    local at = (i - 1) / (SUNSET_STEPS - 1) * (#SUNSET - 1)
+    local k = math.min(#SUNSET - 1, math.floor(at) + 1)
+    local a, b, f = SUNSET[k], SUNSET[k + 1], at - (k - 1)
+    local rgb = 0
+    for c = 1, 3 do
+        rgb = rgb * 256 + math.floor(a[c] + (b[c] - a[c]) * f + 0.5)
+    end
+    sunset[i] = rgb * 256 + 0xFF
+end
+
+function T.sunset(x, y, w, h)
+    local step = w / SUNSET_STEPS
+    for i = 1, SUNSET_STEPS do
+        ui.draw_rect(x + (i - 1) * step, y, step, h, sunset[i])
+    end
+end
+
+-- `accent` marks a state (danger, warning); without it the panel carries the launcher's sunset.
 function T.panel(x, y, w, h, accent)
     ui.draw_rect(x, y, w, h, T.c.bg)
-    ui.draw_rect(x, y, w, 0.0035, accent or T.c.accent)
+    if accent then
+        ui.draw_rect(x, y, w, 0.0035, accent)
+    else
+        T.sunset(x, y, w, 0.0045)
+    end
+end
+
+T.head_h = 0.068
+
+-- The top of every SMSM menu: the name on the left, the menu's title and a line under it on the right.
+function T.head(x, y, w, title, sub, sub_color)
+    ui.draw_rect(x, y, w, T.head_h, T.c.header)
+    T.sunset(x, y, w, 0.0045)
+    ui.draw_text("SMSM", x + T.pad, y + 0.012, T.size.title, T.c.accent, 0)
+    ui.draw_text("LAUNCHER", x + T.pad, y + 0.043, T.size.tiny, T.c.muted, 0)
+    T.text(title, x + w - T.pad, y + 0.011, T.size.title, T.c.title, 2)
+    T.text(sub, x + w - T.pad, y + 0.042, T.size.small, sub_color or T.c.muted, 2)
 end
 
 -- One list row. Returns the text colour and the secondary colour to use on it.
 function T.row(x, y, w, h, selected)
     if selected then
-        ui.draw_rect(x, y, w, h - 0.002, T.c.accent)
+        T.sunset(x, y, w, h - 0.002)
         ui.draw_rect(x + w - 0.004, y, 0.004, h - 0.002, T.c.title)
         return T.c.on_accent, T.c.on_accent
     end
