@@ -1,6 +1,9 @@
 use crate::kv::SyncKvStore;
 use mlua::{ffi, Function, Lua, LuaOptions, StdLib, Table};
-use rfo_shared::{encode, now_ms, ClientScript, PlayerState, ServerMsg};
+use base64::Engine;
+use rfo_shared::{
+    encode, now_ms, valid_ui_resource, ClientScript, PlayerState, ServerMsg, UiData, UiFile, UiPage, MAX_CLIENT_BUNDLE_BYTES,
+};
 use serde::Deserialize;
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
@@ -69,6 +72,83 @@ struct ResourceManifest {
     server_scripts: Vec<String>,
     #[serde(default)]
     client_scripts: Vec<String>,
+    /// HTML page of the resource; it is always part of `files`.
+    ui_page: Option<String>,
+    /// Files the page may load. `dir/*` takes a directory, `dir/**` its subdirectories too.
+    #[serde(default)]
+    files: Vec<String>,
+}
+
+fn collect_files(dir: &Path, rel: &str, deep: bool, out: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(dir.join(rel)) else { return };
+    for e in entries.flatten() {
+        let Ok(name) = e.file_name().into_string() else { continue };
+        let path = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+        match e.file_type() {
+            Ok(t) if t.is_file() => out.push(path),
+            Ok(t) if t.is_dir() && deep => collect_files(dir, &path, deep, out),
+            _ => {}
+        }
+    }
+}
+
+/// Packs the page of a resource, or says why it has to go without.
+fn package_ui(dir: &Path, resource: &str, entry: &str, patterns: &[String]) -> Result<UiPage, String> {
+    if !valid_ui_resource(resource) {
+        return Err("a resource with a ui_page may only use a-z, 0-9, _ and - in its name".into());
+    }
+    let mut paths = vec![entry.to_string()];
+    for p in patterns {
+        if p.contains("..") || p.contains('\\') || p.starts_with('/') {
+            return Err(format!("'{p}' must be a path inside the resource, with /"));
+        }
+        if let Some(d) = p.strip_suffix("/**").or_else(|| (p == "**").then_some("")) {
+            collect_files(dir, d, true, &mut paths);
+        } else if let Some(d) = p.strip_suffix("/*").or_else(|| (p == "*").then_some("")) {
+            collect_files(dir, d, false, &mut paths);
+        } else {
+            paths.push(p.clone());
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    // Everything packed here becomes readable for every player.
+    paths.retain(|p| p != "resource.toml" && !p.ends_with(".lua"));
+    let mut files = Vec::new();
+    for path in paths {
+        let bytes = fs::read(dir.join(&path)).map_err(|e| format!("{path}: {e}"))?;
+        let data = match String::from_utf8(bytes) {
+            Ok(text) => UiData::Text(text),
+            Err(e) => UiData::Base64(base64::engine::general_purpose::STANDARD.encode(e.as_bytes())),
+        };
+        files.push(UiFile { path, data });
+    }
+    if !files.iter().any(|f| f.path == entry) {
+        return Err(format!("ui_page '{entry}' is not a page"));
+    }
+    Ok(UiPage { resource: resource.into(), entry: entry.into(), files })
+}
+
+#[derive(Clone, Default)]
+struct ClientBundle {
+    scripts: Vec<ClientScript>,
+    ui: Vec<UiPage>,
+}
+
+impl ClientBundle {
+    /// Drops the last pages until the message fits what a client accepts.
+    fn fit(mut self) -> Self {
+        while !self.ui.is_empty() && encode(&self.message()).map_or(true, |b| b.len() > MAX_CLIENT_BUNDLE_BYTES) {
+            if let Some(p) = self.ui.pop() {
+                warn!("UI of {} left out: scripts and pages together exceed {} KiB", p.resource, MAX_CLIENT_BUNDLE_BYTES / 1024);
+            }
+        }
+        self
+    }
+
+    fn message(&self) -> ServerMsg {
+        ServerMsg::ClientResources { scripts: self.scripts.clone(), ui: self.ui.clone() }
+    }
 }
 
 pub type DirectSenderMap = Arc<StdMutex<HashMap<Uuid, mpsc::UnboundedSender<Vec<u8>>>>>;
@@ -81,7 +161,7 @@ pub type SyncTeleportGrace = Arc<StdMutex<HashMap<Uuid, u64>>>;
 pub struct LuaRuntime {
     lua: Arc<StdMutex<Lua>>,
     scripts: Arc<StdMutex<Vec<String>>>,
-    client_bundle: Arc<StdMutex<Vec<ClientScript>>>,
+    client_bundle: Arc<StdMutex<ClientBundle>>,
 }
 
 impl LuaRuntime {
@@ -101,7 +181,7 @@ impl LuaRuntime {
             // Replaced by `reload` below.
             lua: Arc::new(StdMutex::new(sandboxed_lua().expect("cannot create Lua state"))),
             scripts: Arc::new(StdMutex::new(Vec::new())),
-            client_bundle: Arc::new(StdMutex::new(Vec::new())),
+            client_bundle: Default::default(),
         };
         rt.reload(
             dir,
@@ -138,7 +218,7 @@ impl LuaRuntime {
             }
         };
         let mut loaded_labels = Vec::new();
-        let mut client_scripts = Vec::new();
+        let mut bundle = ClientBundle::default();
 
         let online_snapshot: Vec<(String, String)> = players
             .lock()
@@ -207,13 +287,25 @@ impl LuaRuntime {
                                 Ok(code) => {
                                     info!("Packaged Client Lua 5.4: {res_name}/client:{rel}");
                                     loaded_labels.push(format!("{res_name} [client: {rel}]"));
-                                    client_scripts.push(ClientScript {
+                                    bundle.scripts.push(ClientScript {
                                         resource: res_name.clone(),
                                         name: rel.clone(),
                                         code,
                                     });
                                 }
                                 Err(e) => warn!("Missing client script {}: {e}", cp.display()),
+                            }
+                        }
+
+                        // 3. Package the HTML page
+                        if let Some(entry) = &manifest.ui_page {
+                            match package_ui(&p, &res_name, entry, &manifest.files) {
+                                Ok(page) => {
+                                    info!("Packaged UI: {res_name}/{entry} ({} file(s))", page.files.len());
+                                    loaded_labels.push(format!("{res_name} [ui: {entry}]"));
+                                    bundle.ui.push(page);
+                                }
+                                Err(e) => warn!("UI of {res_name} not packaged: {e}"),
                             }
                         }
                     } else if p.extension().and_then(|s| s.to_str()) == Some("lua") {
@@ -235,6 +327,7 @@ impl LuaRuntime {
             info!("No resources directory at {}, skipping Lua resources", dir.display());
         }
 
+        let bundle = bundle.fit();
         if let Ok(mut g) = self.lua.lock() {
             *g = lua;
         }
@@ -242,7 +335,7 @@ impl LuaRuntime {
             *s = loaded_labels.clone();
         }
         if let Ok(mut cb) = self.client_bundle.lock() {
-            *cb = client_scripts.clone();
+            *cb = bundle.clone();
         }
 
         // Re-hydrate online player tables (`pstate`, `world_players`, `online_names`) across hot-reloads!
@@ -251,7 +344,7 @@ impl LuaRuntime {
         }
 
         // Broadcast updated client scripts to any already-connected clients (live hot-reload!)
-        if let Ok(buf) = encode(&ServerMsg::ClientResources { scripts: client_scripts }) {
+        if let Ok(buf) = encode(&bundle.message()) {
             let _ = tx.send(buf);
         }
 
@@ -262,8 +355,10 @@ impl LuaRuntime {
         self.scripts.lock().map(|s| s.clone()).unwrap_or_default()
     }
 
-    pub fn client_scripts(&self) -> Vec<ClientScript> {
-        self.client_bundle.lock().map(|c| c.clone()).unwrap_or_default()
+    /// What a joining client gets; `None` when no resource has a client side.
+    pub fn client_resources(&self) -> Option<ServerMsg> {
+        let b = self.client_bundle.lock().ok()?;
+        (!b.scripts.is_empty() || !b.ui.is_empty()).then(|| b.message())
     }
 
     pub fn on_player_join(&self, id: &str, name: &str) {
@@ -908,5 +1003,39 @@ mod tests {
             rt.on_net_event("a", "Host", "coop:mission_reward", "100|0");
         }
         assert_eq!(total().as_deref(), Some("500300"), "4 payouts per minute");
+    }
+
+    #[test]
+    fn a_page_is_packed_with_its_files_but_never_with_scripts() {
+        let dir = std::env::temp_dir().join(format!("rfo-ui-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("ui/img")).unwrap();
+        std::fs::create_dir_all(dir.join("server")).unwrap();
+        for (p, b) in [
+            ("ui/index.html", b"<b>x</b>".as_slice()),
+            ("ui/img/a.png", b"\x89PNG\xff"),
+            ("server/main.lua", b"secret"),
+            ("resource.toml", b""),
+        ] {
+            std::fs::write(dir.join(p), b).unwrap();
+        }
+        let paths = |pat: &[&str]| {
+            let pat: Vec<String> = pat.iter().map(|s| s.to_string()).collect();
+            package_ui(&dir, "menu", "ui/index.html", &pat)
+                .map(|u| u.files.into_iter().map(|f| f.path).collect::<Vec<_>>())
+        };
+        assert_eq!(paths(&[]).unwrap(), ["ui/index.html"]);
+        assert_eq!(paths(&["ui/*"]).unwrap(), ["ui/index.html"]);
+        assert_eq!(paths(&["**"]).unwrap(), ["ui/img/a.png", "ui/index.html"]);
+        assert!(paths(&["../other/*"]).is_err() && paths(&["ui/none.css"]).is_err());
+        assert!(package_ui(&dir, "Menu", "ui/index.html", &[]).is_err());
+        assert!(package_ui(&dir, "menu", "ui/none.html", &[]).is_err());
+
+        let page = package_ui(&dir, "menu", "ui/index.html", &["ui/**".into()]).unwrap();
+        assert!(matches!(&page.files[0].data, UiData::Base64(_)) && matches!(&page.files[1].data, UiData::Text(_)));
+        let big = UiFile { path: "x".into(), data: UiData::Text("x".repeat(MAX_CLIENT_BUNDLE_BYTES)) };
+        let fat = UiPage { resource: "fat".into(), entry: "x".into(), files: vec![big] };
+        let fitted = ClientBundle { scripts: vec![], ui: vec![page, fat] }.fit();
+        assert_eq!(fitted.ui.len(), 1, "an oversized page must not cost players the connection");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

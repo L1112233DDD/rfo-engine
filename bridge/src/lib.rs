@@ -233,6 +233,17 @@ struct IpcStatus {
     connected: bool,
     role: String,
     active: bool,
+    /// Why the server refused this player; empty once it lets them in.
+    rejected: String,
+}
+
+/// Shown by the launcher, which cannot see the server's answer itself.
+static LAST_REJECTION: Mutex<String> = Mutex::new(String::new());
+
+fn note_rejection(reason: &str) {
+    if let Ok(mut g) = LAST_REJECTION.lock() {
+        *g = reason.chars().take(300).collect();
+    }
 }
 
 #[derive(Clone)]
@@ -5365,6 +5376,7 @@ fn start_local_ipc() {
                             connected: NET_CONNECTED.load(Ordering::Relaxed),
                             role: current_role(),
                             active,
+                            rejected: LAST_REJECTION.lock().map(|g| g.clone()).unwrap_or_default(),
                         };
                         if let Ok(json) = serde_json::to_string(&st) {
                             let _ = writeln!(stream, "{json}");
@@ -5652,6 +5664,7 @@ fn connect_and_run(cfg: RfoConfig) {
                     *g = id;
                 }
                 NET_CONNECTED.store(true, Ordering::Release);
+                note_rejection("");
                 log_line(&format!(
                     "welcome id={id} tick_hz={tick_hz} udp_port={udp_port} udp_enabled={}",
                     udp_token != 0
@@ -5659,6 +5672,7 @@ fn connect_and_run(cfg: RfoConfig) {
             }
             ServerMsg::Rejected { reason } => {
                 log_line(&format!("rejected: {reason}"));
+                note_rejection(&reason);
                 if let Ok(mut q) = PENDING_ACTIONS.lock() {
                     push_bounded(
                         &mut q,
@@ -6052,7 +6066,7 @@ fn connect_and_run(cfg: RfoConfig) {
                         );
                     }
                 }
-                Some(ServerMsg::ClientResources { scripts }) => {
+                Some(ServerMsg::ClientResources { scripts, .. }) => {
                     log_line(&format!(
                         "[lua] received {} client script(s) from server",
                         scripts.len()
@@ -6148,6 +6162,7 @@ fn connect_and_run(cfg: RfoConfig) {
                 Some(ServerMsg::Welcome { .. }) => {}
                 Some(ServerMsg::Rejected { reason }) => {
                     log_line(&format!("rejected: {reason}"));
+                    note_rejection(&reason);
                     return;
                 }
                 None => break,

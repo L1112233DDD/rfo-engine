@@ -10,6 +10,7 @@
 *.key
 *.env
 /config/rfo.toml
+/config/launcher.json
 rfo.toml
 *.sql
 /config/world_coordinates.json

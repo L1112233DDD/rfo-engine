@@ -3,7 +3,7 @@
 Built from extracted values in `D:\63ahg-rflop`.
 
 ## What this is
-- `launcher/`  - FiveM-style desktop launcher (egui): Home / Servers / Settings / Console, launch game, start local server, inject DLLs.
+- `launcher/`  - FiveM-style desktop launcher (WebView2 page, Arabic and English): server list with live players and ping, favourites, history, friends (by player name, seen on your saved servers), dark and light theme, direct connect, `rfo://` invites, staged join, local server, signed self-update.
 - `server/`    - Real TCP multiplayer session server (tokio): hello/heartbeat/state/chat/snapshot, timeout reap, player list.
 - `bridge/`    - In-game bridge DLL (cdylib): connects to server, sends state/heartbeat, logs to `%TEMP%\rfo-bridge.log`.
 - `shared/`    - Protocol + extracted game values + config.
@@ -41,14 +41,16 @@ Outputs:
    ```
 3. Share your public IP: `YOUR_IP:30120`.
 
+What launchers show about the server comes from `GET /info.json` on the game port. Set it with `RFO_SERVER_NAME`, `RFO_SERVER_DESC`, `RFO_SERVER_TAGS` (comma separated) and `RFO_SERVER_DISCORD` (an invite link).
+
 ## Run online (client)
-1. Edit `config\rfo.toml`: set `server_addr = "HOST_PUBLIC_IP:30120"` and `player_name`.
-2. Run launcher:
+1. Run launcher:
    ```powershell
    .\target\release\rfo-launcher.exe
    ```
-3. In Servers, select the host server. Press **PLAY**.
-4. Launcher launches `Engine\bin\GTA VI.exe` (fallback to game exe), then injects `rfo_bridge.dll` (+ any extra DLLs).
+2. Set your name in Settings, then type `HOST_PUBLIC_IP:30120` or paste an invite link and press **Connect**.
+3. With VODKA installed the launcher puts the bridge in its mods folder and starts the game through VODKA with your VODKA settings. If only the VODKA window opens, press **Play** there. Mods that were off are switched off again when the game closes.
+4. Without VODKA it starts `Engine\bin\GTA VI.exe` (fallback to game exe) and injects `rfo_bridge.dll` (+ any extra DLLs).
 
 ## Manual bridge injection (if you launch game yourself)
 - Use any injector to inject `target\release\rfo_bridge.dll` into `GTA VI.exe` / `game_scarlett_master.exe`.

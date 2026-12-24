@@ -11,7 +11,7 @@ const RELEASES: &str = "https://github.com/L1112233DDD/rfo-engine/releases";
 const PUBLIC_KEY_HEX: &str = include_str!("../update.pub");
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-fn https_get(url: &str, limit: u64) -> Result<Vec<u8>> {
+fn https_get(url: &str, limit: u64, progress: &dyn Fn(u64)) -> Result<Vec<u8>> {
     let agent = ureq::AgentBuilder::new()
         .https_only(true)
         .timeout_connect(Duration::from_secs(10))
@@ -24,11 +24,16 @@ fn https_get(url: &str, limit: u64) -> Result<Vec<u8>> {
         Err(e) => return Err(e).with_context(|| format!("download {url}")),
     };
     let mut data = Vec::new();
-    response
-        .into_reader()
-        .take(limit + 1)
-        .read_to_end(&mut data)
-        .with_context(|| format!("read {url}"))?;
+    let mut reader = response.into_reader().take(limit + 1);
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut chunk).with_context(|| format!("read {url}"))?;
+        if n == 0 {
+            break;
+        }
+        data.extend_from_slice(&chunk[..n]);
+        progress(data.len() as u64);
+    }
     ensure!(data.len() as u64 <= limit, "download exceeds size limit: {url}");
     Ok(data)
 }
@@ -36,19 +41,29 @@ fn https_get(url: &str, limit: u64) -> Result<Vec<u8>> {
 /// Returns the signed manifest of the latest release when it is newer than this build.
 pub fn check() -> Result<Option<Manifest>> {
     let key = manifest::parse_public_key(PUBLIC_KEY_HEX)?;
-    let bytes = https_get(&format!("{RELEASES}/latest/download/manifest.json"), manifest::MAX_MANIFEST_BYTES)?;
-    let sig = https_get(&format!("{RELEASES}/latest/download/manifest.sig"), manifest::MAX_SIG_BYTES)?;
+    let bytes = https_get(&format!("{RELEASES}/latest/download/manifest.json"), manifest::MAX_MANIFEST_BYTES, &|_| ())?;
+    let sig = https_get(&format!("{RELEASES}/latest/download/manifest.sig"), manifest::MAX_SIG_BYTES, &|_| ())?;
     let latest = manifest::verify_manifest(&bytes, &sig, &key)?;
     Ok(manifest::is_upgrade(CURRENT_VERSION, &latest.version)?.then_some(latest))
 }
 
 /// Downloads the assets of a verified manifest and installs them. Returns log lines.
-pub fn download_and_install(release: &Manifest, self_exe: &Path, vodka_mods: Option<&Path>) -> Result<Vec<String>> {
+/// `progress` gets the bytes received so far and the total.
+pub fn download_and_install(
+    release: &Manifest,
+    self_exe: &Path,
+    vodka_mods: Option<&Path>,
+    progress: &dyn Fn(u64, u64),
+) -> Result<Vec<String>> {
     ensure!(manifest::is_upgrade(CURRENT_VERSION, &release.version)?, "already up to date");
+    let total = release.files.iter().map(|f| f.size).sum();
+    let mut before = 0;
     let mut files = Vec::new();
     for name in ASSETS {
         let url = format!("{RELEASES}/download/v{}/{name}", release.version);
-        files.push((name, https_get(&url, release.entry(name)?.size)?));
+        let size = release.entry(name)?.size;
+        files.push((name, https_get(&url, size, &|n| progress(before + n, total))?));
+        before += size;
     }
     install(release, &files, self_exe, vodka_mods)
 }
@@ -101,22 +116,21 @@ pub fn install(
     }
 
     let mut log = vec![format!("[rfo] updated to {} in {}", release.version, app_dir.display())];
-    if let Some(mods) = vodka_mods.filter(|m| m.is_dir()) {
-        log.push(install_bridge_asi(bridge, &mods.join("rfo_bridge.asi")));
+    // A mod that is switched off or absent stays so; the next join puts the new one in.
+    if let Some(asi) = vodka_mods.map(|m| m.join("rfo_bridge.asi")).filter(|p| p.is_file()) {
+        log.push(install_bridge_asi(bridge, &asi));
     }
     Ok(log)
 }
 
 /// The game's copy is only ever replaced in place; a held file is skipped, not moved aside.
 fn install_bridge_asi(data: &[u8], target: &Path) -> String {
-    let close_game = "close the game, then press \"Install to VODKA\"";
-    if target.exists() {
-        if let Err(e) = fs::OpenOptions::new().write(true).open(target) {
-            return format!(
-                "[rfo] VODKA bridge skipped: {} is in use or not writable ({e}); {close_game}",
-                target.display()
-            );
-        }
+    let close_game = "close the game; the next join puts it in place";
+    if let Err(e) = fs::OpenOptions::new().write(true).open(target) {
+        return format!(
+            "[rfo] VODKA bridge skipped: {} is in use or not writable ({e}); {close_game}",
+            target.display()
+        );
     }
     let result = stage(target, data).and_then(|new| {
         let replaced = backup(target).and_then(|_| fs::rename(&new, target).context("replace"));
@@ -238,6 +252,17 @@ mod tests {
         tampered.push(b' ');
         assert!(verify_manifest(&tampered, &sig, &public).is_err());
         assert!(verify_manifest(&bytes, &sig[..63], &public).is_err());
+    }
+
+    #[test]
+    fn a_switched_off_bridge_is_not_switched_on_by_an_update() {
+        let t = TempDir::new("off");
+        let (app, mods) = (t.0.join("app"), t.0.join("mods"));
+        fs::write(mods.join("rfo_bridge.asi.disabled"), b"old asi").unwrap();
+        let m = release("9.0.0", b"new dll", b"new exe");
+        let files = [(BRIDGE_ASSET, b"new dll".to_vec()), (LAUNCHER_ASSET, b"new exe".to_vec())];
+        install(&m, &files, &app.join(LAUNCHER_ASSET), Some(&mods)).unwrap();
+        assert!(!mods.join("rfo_bridge.asi").exists());
     }
 
     #[test]

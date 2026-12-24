@@ -229,7 +229,10 @@ impl Database {
         ip: &str,
     ) -> std::result::Result<AuthedPlayer, String> {
         if !self.configured {
-            return Ok(AuthedPlayer { name: name.into(), role: "player".into() });
+            let token = clean_token(client_token);
+            let owner = self.owner_claims.iter().any(|(n, t)| n == name && *t == token);
+            let role = if owner { "admin" } else { "player" };
+            return Ok(AuthedPlayer { name: name.into(), role: role.into() });
         }
         let Some(pool) = self.pool.as_ref().filter(|_| self.kv_loaded()) else {
             return Err(DB_UNAVAILABLE.into());
@@ -580,6 +583,19 @@ mod tests {
             db.mark_kv_loaded();
             assert!(db.authenticate("a", "t", "1.2.3.4").await.is_err());
             assert!(matches!(db.save_kv("k", "v").await, Err(SaveError::Unavailable(_))));
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_database_only_the_claimed_owner_is_admin() {
+        let db = Database {
+            pool: None,
+            configured: false,
+            kv_loaded: Default::default(),
+            owner_claims: Arc::new(parse_owner_claims("Boss:aaa")),
+        };
+        for (name, token, role) in [("Boss", "aaa", "admin"), ("Boss", "bbb", "player"), ("Boss", "", "player"), ("Ali", "aaa", "player")] {
+            assert_eq!(db.authenticate(name, token, "1.2.3.4").await.unwrap().role, role, "{name}:{token}");
         }
     }
 }

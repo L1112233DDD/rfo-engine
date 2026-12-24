@@ -14,4 +14,5 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 rfo-shared = { path = "../shared" }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "mysql"] }
+base64 = "0.22"
 mlua = { version = "0.10", features = ["lua54", "vendored", "send"] }

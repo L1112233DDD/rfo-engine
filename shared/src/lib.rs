@@ -342,6 +342,37 @@ pub struct ClientScript {
     pub code: String,
 }
 
+/// The HTML page of a resource with every file it may load.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiPage {
+    pub resource: String,
+    /// Path of the page inside `files`.
+    pub entry: String,
+    pub files: Vec<UiFile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiFile {
+    pub path: String,
+    pub data: UiData,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum UiData {
+    Text(String),
+    Base64(String),
+}
+
+/// Clients up to 0.2.6 drop the connection on a frame above 512 KiB.
+pub const MAX_CLIENT_BUNDLE_BYTES: usize = 480 * 1024;
+
+/// Resource names with a page become host names, so only what a host name can carry.
+pub fn valid_ui_resource(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 48
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ClientMsg {
     Hello {
@@ -457,13 +488,32 @@ pub enum ServerMsg {
     EntityDespawn { net_id: u64 },
     RoleAssigned { role: String },
     ExecAction { kind: String, hash: u64, label: String },
-    ClientResources { scripts: Vec<ClientScript> },
+    ClientResources {
+        scripts: Vec<ClientScript>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ui: Vec<UiPage>,
+    },
     LuaEvent { event: String, payload: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerInfo {
     pub name: String, pub addr: String, pub players: usize, pub max_players: usize, pub ping_ms: u32, pub online: bool,
+}
+
+/// Answer to `GET /info.json` on the game port, so launchers can show a server without joining it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServerDetails {
+    pub name: String,
+    pub description: String,
+    pub discord: String,
+    pub tags: Vec<String>,
+    pub version: String,
+    pub protocol: u16,
+    pub players: Vec<String>,
+    pub max_players: usize,
+    pub uptime_secs: u64,
 }
 
 pub fn encode<T: Serialize>(msg: &T) -> anyhow::Result<Vec<u8>> {
@@ -1252,5 +1302,23 @@ mod tests {
         }
         assert_eq!(total_p, 1);
         assert_eq!(total_e, 20);
+    }
+
+    #[test]
+    fn a_bundle_without_pages_is_the_message_older_versions_know() {
+        let old = r#"{"ClientResources":{"scripts":[]}}"#;
+        assert_eq!(serde_json::to_string(&ServerMsg::ClientResources { scripts: vec![], ui: vec![] }).unwrap(), old);
+        assert!(matches!(
+            decode::<ServerMsg>(old.as_bytes()).unwrap(),
+            ServerMsg::ClientResources { ui, .. } if ui.is_empty()
+        ));
+    }
+
+    #[test]
+    fn page_resources_must_fit_a_host_name() {
+        assert!(valid_ui_resource("00_ui_kit") && valid_ui_resource("player-radar"));
+        for bad in ["", "Admin", "a b", "a/b", "a.b", "قائمة"] {
+            assert!(!valid_ui_resource(bad), "{bad}");
+        }
     }
 }

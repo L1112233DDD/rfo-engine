@@ -1,5 +1,5 @@
 ﻿[workspace]
-members = ["shared", "server", "launcher", "bridge"]
+members = ["shared", "nui", "server", "launcher", "bridge"]
 resolver = "2"
 
 [workspace.package]

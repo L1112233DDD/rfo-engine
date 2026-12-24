@@ -1,0 +1,662 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<title>RFO Launcher</title>
+<style>
+:root{
+  --bg:#1a1a1c;--card:#262628;--card2:#313134;--line:#3a3a3e;--text:#f0f0f1;--dim:#a0a0a6;--ink:#1a1a1c;
+  --accent:#f57837;--glow:#5a2b16;--good:#4ecb8d;--warn:#f2b84b;--bad:#f0656a;--veil:rgba(10,10,12,.72);--r:6px;
+  --head:"Bahnschrift Condensed","Bahnschrift","Segoe UI",Tahoma,sans-serif;
+}
+:root[data-theme=light]{
+  --bg:#ebebed;--card:#fbfbfc;--card2:#e6e6e9;--line:#cfcfd4;--text:#1f1f22;--dim:#5f5f67;--ink:#fbfbfc;
+  --accent:#d95a18;--glow:#fbd9c6;--good:#1f9a61;--warn:#a86f00;--bad:#c9363c;--veil:rgba(60,60,66,.5);
+}
+*{box-sizing:border-box;margin:0}
+html,body{height:100%}
+body{background:var(--bg);color:var(--text);font:14px/1.55 "Segoe UI",Tahoma,sans-serif;display:grid;grid-template-rows:60px minmax(0,1fr);overflow:hidden;user-select:none}
+button,input,textarea,select{font:inherit;color:inherit}
+button{cursor:pointer;border:0;background:none;padding:0}
+button:disabled{cursor:default;opacity:.45}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+h1,h2,.head{font-weight:700;line-height:1.25}
+h1{font-size:24px}h2{font-size:17px}
+h1 i,h2 i,.head i{font-style:inherit;color:var(--dim)}
+:root[lang=en] :is(h1,h2,.head,.btn,.seg button){font-family:var(--head);font-style:italic;letter-spacing:.2px}
+:root[lang=en] :is(h1,h2,.head){text-transform:uppercase}
+bdi.ar{font-family:"Segoe UI",Tahoma,sans-serif;font-style:normal}
+.dim{color:var(--dim)}.small{font-size:12.5px}
+.ltr{direction:ltr;unicode-bidi:isolate;display:inline-block}
+.num{font-variant-numeric:tabular-nums}
+.row{display:flex;align-items:center;gap:10px}.grow{flex:1;min-width:0}
+.cut{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+[hidden]{display:none!important}
+svg.i{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+
+#nav{display:flex;align-items:center;gap:8px;padding:0 20px 0 14px;-webkit-app-region:drag;app-region:drag;min-width:0}
+:root[dir=rtl] #nav{padding:0 14px 0 20px;padding-inline:20px 14px}
+#nav :is(button,.counts){-webkit-app-region:no-drag;app-region:no-drag}
+#nav .group{display:flex;align-items:center;gap:8px}
+.mark{width:40px;height:40px;border-radius:var(--r);background:var(--accent);color:#1b0d05;display:grid;place-items:center;font:italic 800 16px var(--head)}
+.tab{padding:8px 12px;border-radius:var(--r);color:var(--dim);font-weight:600;font-size:15px}
+.tab:hover,.tab[aria-current=page]{color:var(--text)}
+.tab[aria-current=page]{box-shadow:inset 0 -2px var(--accent);border-radius:0}
+.counts{font-size:12px;line-height:1.45;color:var(--dim);white-space:nowrap;padding-inline-end:6px}
+.pill{display:flex;align-items:center;gap:9px;height:40px;padding:0 12px 0 6px;padding-inline:6px 12px;background:var(--card);border-radius:var(--r);font-weight:600;max-width:190px}
+.sq{position:relative;width:40px;height:40px;border-radius:var(--r);background:var(--card);display:grid;place-items:center;flex:none}
+:is(.sq,.pill):hover,.sq[aria-pressed=true]{background:var(--card2)}
+.sq.x:hover{background:#c42b1c;color:#fff}
+.badge{position:absolute;top:-5px;inset-inline-end:-5px;min-width:17px;height:17px;border-radius:5px;padding:0 4px;background:var(--accent);color:#1b0d05;font:700 11px/17px "Segoe UI";text-align:center}
+
+#body{display:grid;grid-template-columns:minmax(0,1fr);gap:14px;padding:4px 20px 18px;min-height:0}
+#body.two{grid-template-columns:minmax(0,1fr) 330px}
+main{overflow:auto;min-width:0;padding-inline-end:8px;scrollbar-width:thin;scrollbar-color:var(--line) transparent}
+main:focus{outline:none}
+section.page{max-width:1500px;margin:0 auto;display:grid;gap:14px;padding-bottom:6px}
+#side{display:flex;flex-direction:column;gap:14px;min-height:0}
+.card{background:var(--card);border-radius:var(--r);padding:18px}
+.dot{width:8px;height:8px;border-radius:50%;background:#7a7a82;flex:none}
+.dot.on{background:var(--good)}.dot.off{background:var(--bad)}.dot.wait{background:var(--warn)}
+.btn{padding:8px 16px;border-radius:var(--r);border:1px solid var(--line);font-weight:600;white-space:nowrap}
+.btn:hover:not(:disabled){background:var(--card2)}
+.btn.primary{background:var(--text);border-color:var(--text);color:var(--ink);box-shadow:inset 4px 0 var(--accent)}
+:root[dir=ltr] .btn.primary{box-shadow:inset -4px 0 var(--accent)}
+.btn.primary:hover:not(:disabled){background:var(--accent);border-color:var(--accent);color:#1b0d05}
+.btn.quiet{border-color:transparent;color:var(--dim)}
+.btn.quiet:hover:not(:disabled){color:var(--text)}
+.btn.big{padding:11px 24px;font-size:15px}
+.icon{width:32px;height:32px;border-radius:var(--r);display:grid;place-items:center;color:var(--dim);flex:none}
+.icon:hover{background:var(--card2);color:var(--text)}
+.icon.fav[aria-pressed=true]{color:var(--accent)}.icon.fav[aria-pressed=true] svg{fill:currentColor}
+input[type=text],textarea{background:var(--bg);border:1px solid var(--line);border-radius:var(--r);padding:9px 12px;width:100%;user-select:text}
+input::placeholder{color:var(--dim)}
+input:focus,textarea:focus{outline:none;border-color:var(--accent)}
+
+.logo{position:relative;overflow:hidden;width:40px;height:40px;border-radius:var(--r);display:grid;place-items:center;flex:none;color:#fff;font:italic 700 17px var(--head);background:linear-gradient(135deg,var(--a),var(--b))}
+.logo::before{content:"";position:absolute;inset:0;background:rgba(255,255,255,.14);clip-path:polygon(0 0,82% 0,8% 100%,0 100%)}
+.logo.mid{width:52px;height:52px;font-size:21px}.logo.huge{width:150px;height:150px;font-size:62px}
+.face{position:relative;width:38px;height:38px;border-radius:50%;display:grid;place-items:center;flex:none;color:#fff;font-weight:700;background:linear-gradient(135deg,var(--a),var(--b))}
+.face.tiny{width:28px;height:28px;font-size:12px}.face.off{background:var(--card2);color:var(--dim)}
+.face .dot{position:absolute;bottom:-1px;inset-inline-end:-1px;width:12px;height:12px;border:2px solid var(--card)}
+
+.tiles{display:grid;grid-template-columns:1.15fr 1.55fr .95fr;gap:14px}
+.tile{background:var(--card);border-radius:var(--r);padding:18px;text-align:start;min-height:170px;display:flex;flex-direction:column;min-width:0}
+button.tile:hover{background:var(--card2)}
+.browse{background:linear-gradient(110deg,var(--glow),var(--card) 92%);flex-direction:row;align-items:flex-end;justify-content:space-between;font-size:27px}
+button.browse:hover{background:linear-gradient(110deg,var(--glow),var(--card2) 92%)}
+.browse .head i{display:block}
+.go{width:42px;height:42px;border-radius:50%;background:var(--text);color:var(--ink);display:grid;place-items:center;flex:none}
+.go svg{fill:currentColor}
+.pair{display:grid;gap:14px}.pair .tile{min-height:0;flex-direction:row;align-items:center;justify-content:space-between;font-size:18px}
+.pair svg{color:var(--dim)}
+.bar2{display:flex;align-items:center;justify-content:space-between;margin-top:6px}
+.top{position:relative;overflow:hidden;display:flex;align-items:center;gap:26px;padding:26px;border-radius:var(--r);background:linear-gradient(100deg,var(--glow),var(--card) 62%)}
+.top::after{content:"RFO";position:absolute;right:-6px;top:50%;transform:translateY(-50%) skewX(-8deg);font:italic 800 250px/1 var(--head);color:var(--text);opacity:.06;pointer-events:none;direction:ltr}
+:root[dir=rtl] .top::after{right:auto;left:14px}
+:root[dir=rtl] .top{background:linear-gradient(260deg,var(--glow),var(--card) 62%)}
+:root[dir=rtl] .browse{background:linear-gradient(250deg,var(--glow),var(--card) 92%)}
+:root[dir=rtl] button.browse:hover{background:linear-gradient(250deg,var(--glow),var(--card2) 92%)}
+.top>*{z-index:1}
+.top h1{font-size:32px}
+.strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px}
+.strip button{display:flex;align-items:center;gap:10px;background:var(--card);border-radius:var(--r);padding:8px 10px;font-weight:600;min-width:0;border-inline-start:3px solid transparent}
+.strip button:hover{background:var(--card2)}
+.strip button[aria-pressed=true]{border-inline-start-color:var(--accent)}
+.strip .logo{width:28px;height:28px;font-size:12px}
+.low{display:grid;grid-template-columns:1.75fr 1fr;gap:14px}.low.one{grid-template-columns:1fr}
+.rank{display:flex;align-items:center;gap:14px;width:100%;padding:6px 8px;border-radius:var(--r);text-align:start}
+.rank:hover{background:var(--card2)}
+.rank>.n{font:italic 700 18px var(--head);color:var(--dim);width:14px}
+.make{justify-content:center;gap:6px;min-height:0}
+
+.stabs{display:flex;gap:18px;align-items:center;padding:0 18px;border-bottom:1px solid var(--line);min-height:58px}
+.stabs button{height:58px;font-weight:700;color:var(--dim);font-size:15px}
+.stabs button[aria-pressed=true]{color:var(--text);box-shadow:inset 0 -3px var(--accent)}
+.social{padding:0;flex:1;min-height:0;display:flex;flex-direction:column}
+.people{overflow:auto;flex:1;padding:14px 18px;display:grid;gap:12px;align-content:start;scrollbar-width:thin;scrollbar-color:var(--line) transparent}
+.person{display:flex;align-items:center;gap:11px;min-height:40px}
+.person .icon{width:28px;height:28px}
+.cap{font-size:12px;color:var(--dim);font-weight:600}
+
+.note{display:flex;gap:12px;align-items:center;padding:12px 16px;border-radius:var(--r);background:var(--card);border-inline-start:3px solid var(--good)}
+.note.warn{border-color:var(--warn)}.note.accent{border-color:var(--accent)}
+.bar{height:5px;border-radius:3px;background:var(--card2);overflow:hidden}.bar i{display:block;height:100%;background:var(--accent);transition:width .25s}
+.direct{display:flex;gap:10px}.direct input{padding:11px 14px;font-size:15px;background:var(--card)}
+.tools{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.tools .find{flex:1;min-width:180px;background:var(--card)}
+.seg{display:flex;background:var(--card);border-radius:var(--r);padding:3px}.card .seg{background:var(--bg)}
+.seg button{padding:6px 14px;border-radius:4px;color:var(--dim);font-weight:600}
+.seg button[aria-pressed=true]{background:var(--card2);color:var(--text)}
+select{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:8px 10px}
+.list{display:grid;gap:8px}
+.srv{display:grid;grid-template-columns:auto auto minmax(0,1fr) 84px 76px auto auto;gap:13px;align-items:center;background:var(--card);border-radius:var(--r);padding:11px 14px;cursor:pointer;border-inline-start:3px solid transparent}
+.srv:hover{background:var(--card2)}.srv.sel{border-inline-start-color:var(--accent)}
+.srv b{font-weight:600;font-size:15px}
+.tag{font-size:11.5px;color:var(--dim);border:1px solid var(--line);border-radius:4px;padding:0 6px;margin-inline-end:4px}
+.empty{padding:38px 20px;text-align:center;color:var(--dim);border:1px dashed var(--line);border-radius:var(--r)}
+.split{display:grid;grid-template-columns:minmax(0,1fr) 310px;gap:14px;align-items:start}
+.detail{position:sticky;top:0;display:grid;gap:14px}
+.players{display:flex;flex-wrap:wrap;gap:6px;max-height:170px;overflow:auto}
+.players span{background:var(--card2);border-radius:4px;padding:2px 9px}
+
+.set{display:grid;gap:14px}
+.set .line{display:flex;align-items:center;gap:16px;justify-content:space-between}
+.sw{position:relative;width:42px;height:24px;border-radius:12px;background:#75757d;flex:none;transition:background .15s}
+.sw::after{content:"";position:absolute;top:3px;inset-inline-start:3px;width:18px;height:18px;border-radius:50%;background:#fff;transition:inset-inline-start .15s}
+.sw[aria-checked=true]{background:var(--accent)}.sw[aria-checked=true]::after{inset-inline-start:21px}
+summary{cursor:pointer;font-weight:600}
+details>div{margin-top:14px}
+label.f{display:grid;gap:5px}
+pre{direction:ltr;text-align:left;background:var(--card);border-radius:var(--r);padding:14px;font:12.5px/1.6 Consolas,monospace;overflow:auto;height:calc(100vh - 150px);white-space:pre-wrap;user-select:text;unicode-bidi:plaintext}
+
+.veil{position:fixed;inset:60px 0 0;background:var(--veil);display:grid;place-items:center;z-index:5}
+.dialog:focus{outline:none}
+.dialog{position:relative;overflow:hidden;width:min(500px,92vw);background:var(--card);border-radius:8px;padding:26px;display:grid;gap:18px;box-shadow:0 18px 60px rgba(0,0,0,.4)}
+.meet{display:flex;align-items:center;gap:12px}.meet hr{width:32px;border:0;border-top:1px solid var(--dim)}
+.meet .face{width:52px;height:52px;font-size:20px}
+.dialog>.bar{position:absolute;bottom:0;inset-inline:0;height:4px;border-radius:0}
+.steps{list-style:none;padding:0;display:grid;gap:2px}
+.steps li{display:flex;gap:12px;align-items:flex-start;padding:7px 0;color:var(--dim)}
+.steps .k{width:22px;height:22px;border-radius:50%;border:2px solid var(--line);flex:none;display:grid;place-items:center;font-size:12px;font-weight:700}
+.steps li.done .k{background:var(--good);border-color:var(--good);color:#06180f}
+.steps li.now{color:var(--text);font-weight:600}.steps li.now .k{border-color:var(--accent);border-inline-end-color:transparent;animation:spin .9s linear infinite}
+.steps li.fail{color:var(--text);font-weight:600}.steps li.fail .k{background:var(--bad);border-color:var(--bad);color:#250405}
+.steps small{display:block;font-weight:400;color:var(--dim)}
+.why{border-inline-start:3px solid var(--bad);background:var(--card2);border-radius:var(--r);padding:14px;display:grid;gap:5px;user-select:text}
+@keyframes spin{to{transform:rotate(360deg)}}
+@keyframes open{from{clip-path:circle(0 at var(--x) var(--y))}to{clip-path:circle(150% at var(--x) var(--y))}}
+::view-transition-old(root),::view-transition-new(root){animation:none;mix-blend-mode:normal}
+::view-transition-new(root){animation:open .45s ease-out}
+#toasts{position:fixed;bottom:20px;inset-inline-end:20px;display:grid;gap:8px;z-index:9}
+.toast{background:var(--card2);border-inline-start:3px solid var(--good);border-radius:var(--r);padding:10px 16px;max-width:380px;overflow-wrap:anywhere;box-shadow:0 6px 24px rgba(0,0,0,.3)}
+.toast.error{border-inline-start-color:var(--bad)}
+@media(max-width:1120px){#body.two{grid-template-columns:minmax(0,1fr) 290px}.split{grid-template-columns:1fr}.detail{position:static}.counts{display:none}.logo.huge{width:110px;height:110px;font-size:46px}}
+@media(prefers-reduced-motion:reduce){*{animation-duration:2.5s!important;transition:none!important}::view-transition-new(root){animation:none!important}}
+</style>
+</head>
+<body>
+<header id="nav"></header>
+<div id="body">
+  <main id="main" tabindex="-1">
+    <section class="page" id="p-play" hidden></section>
+    <section class="page" id="p-servers" hidden></section>
+    <section class="page" id="p-host" hidden></section>
+    <section class="page" id="p-settings" hidden></section>
+    <section class="page" id="p-log" hidden></section>
+  </main>
+  <aside id="side"></aside>
+</div>
+<div id="overlay"></div>
+<div id="toasts" role="status" aria-live="polite"></div>
+<script>
+"use strict";
+const T={
+ar:{
+play:"الرئيسية",servers:"السيرفرات",host:"سيرفري",settings:"الإعدادات",log:"السجل",
+directHint:"اكتب عنوان السيرفر أو الصق رابط الدعوة",connect:"دخول",lastServer:"آخر سيرفر",
+favorites:"المفضلة",all:"الكل",history:"السابقة",search:"ابحث بالاسم أو العنوان",sort:"الترتيب",
+byPlayers:"الأكثر لاعبين",byPing:"الأسرع اتصالًا",byName:"الاسم",byRecent:"الأحدث دخولًا",
+online:"شغال",offline:"مغلق",checking:"جاري الفحص",players:"اللاعبون",ping:"الاستجابة",ms:"م.ث",
+noServers:"ما فيه سيرفرات هنا. اكتب عنوان سيرفر فوق واضغط «إضافة».",noMatch:"ما فيه سيرفر يطابق البحث.",
+noFav:"ما أضفت أي سيرفر للمفضلة. اضغط القلب جنب السيرفر.",noHist:"ما دخلت أي سيرفر من هذا اللانشر بعد.",
+add:"إضافة",refresh:"تحديث",clearHistory:"مسح السجل",pick:"اختر سيرفر لعرض تفاصيله.",
+address:"العنوان",copyInvite:"نسخ رابط الدعوة",copied:"تم النسخ",rename:"الاسم عندك",save:"حفظ",remove:"إزالة من القائمة",
+discord:"ديسكورد",version:"إصدار السيرفر",oldServer:"هذا السيرفر قديم وما يرسل اسمه ولا عدد لاعبيه، لكن الدخول يشتغل.",
+nobody:"ما فيه أحد الآن",uptime:"شغال من",
+gameOn:"اللعبة شغالة",gameOff:"اللعبة مغلقة",inServer:"متصل بالسيرفر",notInServer:"غير متصل بسيرفر",
+upAvail:v=>`الإصدار ${v} جاهز للتنزيل`,upNow:"تحديث الآن",upGet:(v,p)=>`تنزيل الإصدار ${v}: ‏${p}%`,
+upRestart:v=>`تم تركيب الإصدار ${v}. أعد تشغيل اللانشر ليعمل.`,restart:"إعادة التشغيل",upLatest:"عندك آخر إصدار",
+upCheck:"فحص التحديثات",upChecking:"جاري فحص التحديثات",upFail:"تعذر التحديث",
+modsOff:"خيار تعطيل المودات مفعّل في إعدادات VODKA، فلن تتصل اللعبة بأي سيرفر. أوقفه من إعدادات VODKA.",
+noGame:"ما لقيت VODKA ولا ملفات اللعبة. حدد مجلد اللعبة.",chooseFolder:"تحديد المجلد",
+noBridge:"ملف rfo_bridge.dll غير موجود بجانب اللانشر. نزّل النسخة كاملة من جديد.",
+joining:"جاري الدخول",s_server:"فحص السيرفر",s_files:"تجهيز الملفات",s_game:"تشغيل اللعبة",s_connect:"الاتصال بالسيرفر",
+pressPlay:"اللعبة تشتغل لحالها. لو ما بدأت، اضغط Play في نافذة VODKA",waitGame:"ينتظر اللعبة تكمل التحميل",
+slow:"أخذ وقت أطول من المعتاد. لو اللعبة وصلت للعالم وما اتصلت، تأكد إن المودات مفعّلة في VODKA.",
+cancel:"إلغاء",close:"إغلاق",retry:"إعادة المحاولة",
+inGame:n=>`أنت داخل ${n}`,lost:"انقطع الاتصال، واللعبة تحاول ترجع",
+linkTitle:"دعوة لسيرفر",linkAsk:"وصلتك دعوة لهذا السيرفر. تدخل؟",later:"ليس الآن",
+hostIntro:"شغّل سيرفر على جهازك والعب مع أصدقائك. يتوقف مع إغلاق اللانشر.",port:"المنفذ",start:"تشغيل السيرفر",stop:"إيقاف السيرفر",
+starting:"جاري التشغيل",stopping:"جاري الحفظ والإيقاف",joinMine:"ادخل سيرفري",lan:"عنوانك داخل الشبكة",
+hostNet:"صديقك في نفس الشبكة يدخل بهذا العنوان. من خارج الشبكة يحتاج فتح المنفذ TCP وUDP في الراوتر.",
+hostRunning:"السيرفر شغال",hostStopped:"السيرفر متوقف",
+browse:"تصفح السيرفرات",yourServers:"سيرفراتك المحفوظة",seeAll:"عرض الكل",fullest:"الأكثر لاعبين",makeServer:"أنشئ سيرفر",makeNote:"شغّل سيرفرك على هذا الجهاز بضغطة.",manage:"إدارة السيرفر",
+firstServer:"ما عندك سيرفرات محفوظة. اكتب العنوان أو الصق رابط الدعوة.",nPlayers:n=>n===0?"ما فيه لاعبين":n===1?"لاعب واحد":n===2?"لاعبان":n<=10?`${n} لاعبين`:`${n} لاعب`,nServers:n=>n===0?"ما فيه سيرفر شغال":n===1?"سيرفر شغال":n===2?"سيرفران شغالان":n<=10?`${n} سيرفرات شغالة`:`${n} سيرفر شغال`,
+friends:"الأصدقاء",nowOn:"داخل السيرفرات",friendHint:"اسم صديقك في السيرفر",fIn:"يلعبون الآن",fOut:"غير موجودين",notSeen:"مو داخل سيرفراتك",unfriend:"إزالة الصديق",you:"أنت",
+noFriends:"أضف صديقك باسمه، ويظهر هنا لما يدخل واحد من سيرفراتك.",muteServers:"عندك سيرفر قديم ما يرسل أسماء اللاعبين، فما يظهرون هنا.",
+status:"الحالة",stoppedShort:"متوقف",upReady:"فيه إصدار جديد",dark:"الوضع الداكن",light:"الوضع الفاتح",wMin:"تصغير",wMax:"تكبير",wBack:"استعادة",
+player:"اللاعب",playerName:"اسمك في السيرفر",playerNote:"السيرفر يربط الاسم بهذا الجهاز. تغييره يعني حساب جديد في السيرفر.",
+language:"اللغة",launcher:"اللانشر",autoUpdate:"تنزيل التحديثات تلقائيًا",minimize:"تصغير اللانشر بعد الدخول",
+links:"فتح روابط الدعوة rfo://‎ بهذا اللانشر",inTheGame:"داخل اللعبة",ambient:"إيقاف المارة والزحمة العشوائية عشان يشوف الكل نفس الشارع",
+clothes:"مزامنة الملابس",restartGame:"تعمل من الدخول القادم",folder:"مجلد اللعبة",change:"تغيير",notFound:"غير موجود",
+trouble:"حل المشاكل",openLogs:"مجلد السجلات",openMods:"مجلد المودات",openConfig:"مجلد الإعدادات",copyReport:"نسخ تقرير المشكلة",
+reportNote:"التقرير يخفي اسمك وعناوين السيرفرات.",resetCfg:"إرجاع الإعدادات",resetAsk:"اضغط مرة ثانية للتأكيد",
+advanced:"خيارات التشغيل بدون VODKA",gameExe:"ملف اللعبة",engineExe:"ملف المحرك",extraDlls:"ملفات DLL إضافية، كل ملف في سطر",
+autoInject:"تركيب الجسر تلقائيًا",min:"د",hour:"س",day:"ي",
+toast:{saved:"تم الحفظ",save_failed:"تعذر الحفظ",bad_address:"العنوان غير صحيح",bad_name:"اكتب اسمًا صحيحًا",reset_done:"رجعت الإعدادات، واسمك وحسابك محفوظان",
+no_folder:"المجلد غير موجود",bad_folder:"ما لقيت اللعبة في هذا المجلد",restart_failed:"تعذرت إعادة التشغيل",
+host_ended:"توقف السيرفر من نفسه. التفاصيل في السجل.",host_failed:"تعذر تشغيل السيرفر"},
+err:{E01:["السيرفر ما يرد","تأكد من العنوان، أو اسأل صاحب السيرفر إذا كان شغال."],
+E02:["إصدارك ما يطابق السيرفر","حدّث اللانشر. لو عندك آخر إصدار، فالسيرفر هو اللي يحتاج تحديث."],
+E03:["ملف اللعبة غير موجود","حدد مجلد اللعبة من الإعدادات."],
+E04:["ملف ناقص بجانب اللانشر","نزّل النسخة كاملة من جديد. لو حذفه برنامج الحماية، استثنِ مجلد اللانشر."],
+E05:["تعذر تجهيز ملفات اللعبة","أغلق اللعبة وVODKA وحاول مرة ثانية."],
+E06:["اللعبة ما اشتغلت","شغّل VODKA بنفسك وشوف إذا تفتح."],
+E07:["السيرفر ممتلئ","جرّب بعد شوي."],
+E08:["اللعبة شغالة الآن","أغلقها أولًا. الدخول لسيرفر يحتاج تشغيل جديد."],
+E09:["نافذة VODKA أُغلقت","حاول مرة ثانية واضغط Play داخل VODKA."],
+E10:["السيرفر رفض دخولك","السبب من السيرفر:"],
+E11:["اللعبة أُغلقت قبل الاتصال","لو تكررت، انسخ تقرير المشكلة من الإعدادات."]}},
+en:{
+play:"Home",servers:"Servers",host:"My server",settings:"Settings",log:"Log",
+directHint:"Type a server address or paste an invite link",connect:"Connect",lastServer:"Last server",
+favorites:"Favourites",all:"All",history:"History",search:"Search by name or address",sort:"Sort",
+byPlayers:"Most players",byPing:"Lowest ping",byName:"Name",byRecent:"Recently joined",
+online:"Online",offline:"Offline",checking:"Checking",players:"Players",ping:"Ping",ms:"ms",
+noServers:"No servers here. Type an address above and press Add.",noMatch:"No server matches the search.",
+noFav:"No favourites yet. Press the heart next to a server.",noHist:"You have not joined a server from this launcher yet.",
+add:"Add",refresh:"Refresh",clearHistory:"Clear history",pick:"Select a server to see its details.",
+address:"Address",copyInvite:"Copy invite link",copied:"Copied",rename:"Your name for it",save:"Save",remove:"Remove from list",
+discord:"Discord",version:"Server version",oldServer:"This older server does not report its name or players. Joining works.",
+nobody:"Nobody right now",uptime:"Up for",
+gameOn:"Game running",gameOff:"Game closed",inServer:"In a server",notInServer:"Not in a server",
+upAvail:v=>`Version ${v} is available`,upNow:"Update now",upGet:(v,p)=>`Downloading ${v}: ${p}%`,
+upRestart:v=>`Version ${v} is installed. Restart the launcher to use it.`,restart:"Restart",upLatest:"Up to date",
+upCheck:"Check for updates",upChecking:"Checking for updates",upFail:"Update failed",
+modsOff:"Native mods are switched off in VODKA's settings, so the game cannot connect to any server. Switch them on in VODKA.",
+noGame:"Neither VODKA nor the game files were found. Choose the game folder.",chooseFolder:"Choose folder",
+noBridge:"rfo_bridge.dll is missing next to the launcher. Download the full package again.",
+joining:"Joining",s_server:"Check the server",s_files:"Prepare files",s_game:"Start the game",s_connect:"Connect to the server",
+pressPlay:"The game starts by itself. If it does not, press Play in the VODKA window",waitGame:"Waiting for the game to finish loading",
+slow:"This is taking longer than usual. If the game reached the world without connecting, check that native mods are on in VODKA.",
+cancel:"Cancel",close:"Close",retry:"Try again",
+inGame:n=>`You are in ${n}`,lost:"Connection lost. The game is reconnecting.",
+linkTitle:"Server invite",linkAsk:"You were invited to this server. Join?",later:"Not now",
+hostIntro:"Run a server on this computer and play with friends. It stops when the launcher closes.",port:"Port",start:"Start server",stop:"Stop server",
+starting:"Starting",stopping:"Saving and stopping",joinMine:"Join my server",lan:"Your local network address",
+hostNet:"Friends on the same network join with this address. From outside, forward the port for TCP and UDP in your router.",
+hostRunning:"Server running",hostStopped:"Server stopped",
+browse:"Browse servers",yourServers:"Your servers",seeAll:"See all",fullest:"Most players",makeServer:"Create a server",makeNote:"Run your own server on this computer with one click.",manage:"Manage server",
+firstServer:"You have no saved servers. Type an address or paste an invite link.",nPlayers:n=>n===1?"1 player":`${n} players`,nServers:n=>n===1?"1 server online":`${n} servers online`,
+friends:"Friends",nowOn:"Playing now",friendHint:"Your friend's name on the server",fIn:"In game",fOut:"Not around",notSeen:"Not on your servers",unfriend:"Remove friend",you:"You",
+noFriends:"Add a friend by name. They show up here when they join one of your servers.",muteServers:"One of your servers is older and does not send player names, so its players are not shown.",
+status:"Status",stoppedShort:"Stopped",upReady:"New version",dark:"Dark theme",light:"Light theme",wMin:"Minimise",wMax:"Maximise",wBack:"Restore",
+player:"Player",playerName:"Your name on servers",playerNote:"Servers tie the name to this computer. Changing it means a new account there.",
+language:"Language",launcher:"Launcher",autoUpdate:"Download updates automatically",minimize:"Minimise the launcher after joining",
+links:"Open rfo:// invite links with this launcher",inTheGame:"In the game",ambient:"Turn off random traffic and pedestrians so everyone sees the same street",
+clothes:"Sync clothing",restartGame:"Applies from the next join",folder:"Game folder",change:"Change",notFound:"Not found",
+trouble:"Troubleshooting",openLogs:"Logs folder",openMods:"Mods folder",openConfig:"Settings folder",copyReport:"Copy problem report",
+reportNote:"The report hides your name and server addresses.",resetCfg:"Reset settings",resetAsk:"Press again to confirm",
+advanced:"Start options without VODKA",gameExe:"Game program",engineExe:"Engine program",extraDlls:"Extra DLL files, one per line",
+autoInject:"Load the bridge automatically",min:"m",hour:"h",day:"d",
+toast:{saved:"Saved",save_failed:"Could not save",bad_address:"That is not a valid address",bad_name:"Enter a valid name",reset_done:"Settings reset. Your name and account were kept.",
+no_folder:"The folder does not exist",bad_folder:"The game was not found in this folder",restart_failed:"Could not restart",
+host_ended:"The server stopped by itself. See the log.",host_failed:"Could not start the server"},
+err:{E01:["The server does not answer","Check the address, or ask the owner whether it is running."],
+E02:["Your version does not match the server","Update the launcher. If you have the latest version, the server needs the update."],
+E03:["The game program was not found","Choose the game folder in Settings."],
+E04:["A file is missing next to the launcher","Download the full package again. If your antivirus removed it, exclude the launcher's folder."],
+E05:["The game files could not be prepared","Close the game and VODKA, then try again."],
+E06:["The game did not start","Start VODKA yourself and see whether it opens."],
+E07:["The server is full","Try again later."],
+E08:["The game is already running","Close it first. Joining a server needs a fresh start."],
+E09:["The VODKA window was closed","Try again and press Play in VODKA."],
+E10:["The server refused you","The server's reason:"],
+E11:["The game closed before connecting","If it happens again, copy the problem report from Settings."]}}
+};
+const ICON={
+play:"M8 5v14l11-7z",heart:"M12 20s-7.5-4.6-7.5-10A4.2 4.2 0 0 1 12 7.4 4.2 4.2 0 0 1 19.5 10c0 5.4-7.5 10-7.5 10z",
+clock:"M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17zM12 7.5V12l3 2",
+people:"M9 11.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7zM2.5 19.5c0-3.5 2.9-5.5 6.5-5.5s6.5 2 6.5 5.5M15.5 5a3.5 3.5 0 0 1 0 6.3M18 14.6c2.1.8 3.5 2.4 3.5 4.9",
+sun:"M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6 7 7M17 17l1.4 1.4M18.4 5.6 17 7M7 17l-1.4 1.4",
+moon:"M19.5 14.5A8 8 0 0 1 9.5 4.5a8 8 0 1 0 10 10z",
+gear:"M4 7h9M17 7h3M4 17h3M11 17h9M15 4.5v5M9 14.5v5",
+min:"M6 12h12",max:"M6.5 6.5h11v11h-11z",back:"M6 9h9v9H6zM9 9V6h9v9h-3",x:"M6.5 6.5l11 11M17.5 6.5l-11 11"};
+let S=null,LOG=[];
+const V={page:"play",tab:"all",find:"",sort:"players",sel:null,direct:"",hideGame:false,reset:0,port:null,feat:null,stab:"friends",friend:"",social:true};
+try{V.social=localStorage.social!=="0"}catch{}
+const $=id=>document.getElementById(id);
+const t=k=>T[S?S.lang:"ar"][k];
+const send=o=>{const w=window.chrome&&window.chrome.webview;if(w)w.postMessage(JSON.stringify(o))};
+function h(tag,props,...kids){
+  const e=document.createElement(tag);
+  for(const[k,v]of Object.entries(props||{})){
+    if(v===undefined||v===null||v===false)continue;
+    if(k.startsWith("on"))e.addEventListener(k.slice(2),v);
+    else if(k==="class")e.className=v;
+    else if(k==="value")e.value=v;
+    else e.setAttribute(k,v===true?"":v);
+  }
+  if(tag==="bdi"&&/[\u0600-\u06ff]/.test(kids[0]))e.classList.add("ar");
+  for(const c of kids.flat(Infinity))if(c!==null&&c!==undefined&&c!==false)e.append(c);
+  return e;
+}
+function icon(n){
+  const ns="http://www.w3.org/2000/svg",s=document.createElementNS(ns,"svg"),p=document.createElementNS(ns,"path");
+  s.setAttribute("viewBox","0 0 24 24");s.setAttribute("class","i");s.setAttribute("aria-hidden","true");p.setAttribute("d",ICON[n]);s.append(p);return s;
+}
+const ltr=(x,c)=>h("bdi",{class:"ltr num "+(c||"")},x);
+const btn=(label,on,cls,off)=>h("button",{class:"btn "+(cls||""),onclick:on,disabled:off,type:"button"},label);
+const nameOf=s=>s.name||s.addr;
+const byAddr=a=>S.servers.find(s=>s.addr===a);
+const busy=()=>!!(S.joining&&!S.joining.failure);
+const connect=a=>{V.hideGame=false;send({cmd:"connect",addr:a})};
+/* Redrawing must not take the focus or the half-typed text away. */
+function draw(box,...kids){
+  const a=document.activeElement,key=a&&box.contains(a)?a.dataset.k:null;
+  const keep=key&&"selectionStart"in a?[a.value,a.selectionStart,a.selectionEnd]:null;
+  const tops=[...box.querySelectorAll("[data-scroll]")].map(e=>[e.dataset.scroll,e.scrollTop]);
+  box.replaceChildren(...kids.flat(Infinity).filter(Boolean));
+  for(const[k,y]of tops){const e=box.querySelector(`[data-scroll="${k}"]`);if(e)e.scrollTop=y}
+  if(key){
+    const e=box.querySelector(`[data-k="${CSS.escape(key)}"]`);
+    if(e){if(keep){e.value=keep[0];e.focus({preventScroll:true});try{e.setSelectionRange(keep[1],keep[2])}catch{}}else e.focus({preventScroll:true})}
+  }
+}
+function k(e,key){e.dataset.k=key;return e}
+
+function dot(l){return h("i",{class:"dot "+(!l.known?"wait":l.online?"on":"off"),title:!l.known?t("checking"):l.online?t("online"):t("offline")})}
+function count(l){return l.info?ltr(`${l.info.players.length}/${l.info.max_players}`):"—"}
+function ping(l){return l.online?h("span",{class:"num"},ltr(l.ping_ms)," ",t("ms")):"—"}
+function heart(s){
+  return k(h("button",{class:"icon fav","aria-pressed":String(s.favorite),"aria-label":t("favorites"),type:"button",
+    onclick:e=>{e.stopPropagation();send({cmd:"favorite",addr:s.addr,on:!s.favorite})}},icon("heart")),"fav-"+s.addr);
+}
+function serverRow(s,open){
+  const l=s.live;
+  return h("div",{class:"srv"+(open&&V.sel===s.addr?" sel":""),onclick:()=>{V.sel=s.addr;V.page="servers";render()}},
+    dot(l),logo(s),
+    h("div",{class:"grow"},h("div",{class:"cut"},k(h("button",{type:"button",class:"cut",style:"max-width:100%;text-align:start"},h("b",{},h("bdi",{},nameOf(s)))),"row-"+s.addr)),
+      h("div",{class:"small dim cut"},(l.info&&l.info.tags||[]).slice(0,4).map(x=>h("span",{class:"tag"},h("bdi",{},x))),s.name?ltr(s.addr):"")),
+    h("div",{class:"small"},h("div",{class:"dim"},t("players")),count(l)),
+    h("div",{class:"small"},h("div",{class:"dim"},t("ping")),ping(l)),
+    heart(s),
+    k(btn(t("connect"),e=>{e.stopPropagation();connect(s.addr)},l.online?"primary":"",busy()),"go-"+s.addr));
+}
+
+const PAL=[["#e0773f","#7c3413"],["#3f9b8f","#1c5750"],["#5b7fd6","#2a3f7d"],["#a463c9","#53296b"],["#5aa35c","#28552b"],["#c9992e","#6b4d0f"]];
+function paint(x){let n=0;for(const c of x)n=(n*31+c.codePointAt(0))>>>0;const[a,b]=PAL[n%PAL.length];return`--a:${a};--b:${b}`}
+function initials(x){
+  const w=(x.match(/[\p{L}\p{N}]+/gu)||["?"]).map(y=>[...y]);
+  return /[\u0600-\u06ff]/.test(w[0][0])?w[0][0]:(w[0][0]+(w[1]&&/[a-z0-9]/i.test(w[1][0])?w[1][0]:w[0][1]||"")).toUpperCase();
+}
+const logo=(s,c)=>h("span",{class:"logo "+(c||""),style:paint(s.addr),"aria-hidden":"true"},initials(nameOf(s)));
+const face=(n,c,state)=>h("span",{class:"face "+(c||""),style:c==="off"?null:paint(n.toLowerCase()),"aria-hidden":"true"},initials(n)[0],state&&h("i",{class:"dot "+state}));
+/* First word bright, the rest dim. */
+function two(x){const i=x.indexOf(" ");return i<0?[x]:[x.slice(0,i)," ",h("i",{},x.slice(i+1))]}
+const go=(p,more)=>{V.page=p;Object.assign(V,more);render();$("main").scrollTop=0};
+const people=s=>s.live.info?s.live.info.players:[];
+/* Everyone on the player's own list of servers: there is no central friend service. */
+const whereIs=n=>S.servers.find(s=>s.live.online&&people(s).some(p=>p.toLowerCase()===n.toLowerCase()));
+const isFriend=n=>S.friends.some(f=>f.toLowerCase()===n.toLowerCase());
+function remember(){try{localStorage.social=V.social?"1":"0"}catch{}}
+
+function drawNav(){
+  const pages=["servers",S.host.available&&"host","log"].filter(Boolean),up=S.servers.filter(s=>s.live.online);
+  const here=S.friends.filter(whereIs).length,light=S.prefs.theme==="light",home=V.page==="play";
+  const sq=(key,label,ic,on,cls,extra)=>k(h("button",{type:"button",class:"sq "+(cls||""),"aria-label":label,title:label,onclick:on,...extra},icon(ic)),"nav-"+key);
+  const friends=sq("social",t("friends"),"people",()=>{V.social=home?!V.social:true;remember();go("play")},"",{"aria-pressed":String(home&&V.social)});
+  if(here)friends.append(h("span",{class:"badge"},here));
+  draw($("nav"),
+    h("div",{class:"group grow",id:"tabs"},
+      k(h("button",{type:"button",class:"mark","aria-label":t("play"),title:t("play"),"aria-current":home?"page":null,onclick:()=>go("play")},"RFO"),"nav-play"),
+      pages.map(p=>k(h("button",{class:"tab head",type:"button","aria-current":V.page===p?"page":null,onclick:()=>go(p)},t(p)),"nav-"+p))),
+    h("div",{class:"group",id:"acts"},
+      h("div",{class:"counts"},h("div",{},t("nPlayers")(up.reduce((n,s)=>n+people(s).length,0))),h("div",{},t("nServers")(up.length))),
+      k(h("button",{type:"button",class:"pill",title:t("playerName"),onclick:()=>go("settings")},face(S.player,"tiny"),h("bdi",{class:"cut"},S.player)),"nav-player"),
+      friends,
+      sq("theme",light?t("dark"):t("light"),light?"moon":"sun",flip),
+      sq("settings",t("settings"),"gear",()=>go("settings"),"",{"aria-pressed":String(V.page==="settings")})),
+    h("div",{class:"group"},
+      sq("min",t("wMin"),"min",()=>send({cmd:"window",what:"minimize"})),
+      sq("max",S.maximized?t("wBack"):t("wMax"),S.maximized?"back":"max",()=>send({cmd:"window",what:"maximize"})),
+      sq("close",t("close"),"x",()=>send({cmd:"window",what:"close"}),"x")));
+}
+function flip(e){
+  const r=e.currentTarget.getBoundingClientRect(),theme=S.prefs.theme==="light"?"dark":"light",root=document.documentElement;
+  root.style.setProperty("--x",r.x+r.width/2+"px");root.style.setProperty("--y",r.y+r.height/2+"px");
+  const apply=()=>{S.prefs.theme=theme;render()};
+  if(document.startViewTransition)document.startViewTransition(apply);else apply();
+  send({cmd:"set_prefs",theme});
+}
+function updateNote(){
+  const u=S.update;
+  if(u.state==="available")return h("div",{class:"note accent"},h("div",{class:"grow"},t("upAvail")(u.version)),btn(t("upNow"),()=>send({cmd:"install_update"}),"primary"));
+  if(u.state==="installing"){const b=h("i");b.style.width=u.percent+"%";return h("div",{class:"note accent"},h("div",{class:"grow"},h("div",{style:"margin-bottom:8px"},t("upGet")(u.version,u.percent)),h("div",{class:"bar"},b)))}
+  if(u.state==="restart")return h("div",{class:"note accent"},h("div",{class:"grow"},t("upRestart")(u.version)),btn(t("restart"),()=>send({cmd:"restart"}),"primary"));
+  return null;
+}
+function notes(){
+  const g=S.game,j=S.joining,out=[];
+  if(j&&!j.failure&&j.stage==="in_game"&&(V.hideGame||j.slow)){const s=byAddr(j.addr);
+    out.push(h("div",{class:"note "+(j.slow?"warn":"")},h("i",{class:"dot "+(j.slow?"wait":"on")}),h("div",{class:"grow"},j.slow?t("lost"):t("inGame")(s?nameOf(s):j.addr))))}
+  out.push(updateNote());
+  if(!g.bridge_file)out.push(h("div",{class:"note warn"},t("noBridge")));
+  if(g.vodka&&g.mods_off)out.push(h("div",{class:"note warn"},t("modsOff")));
+  if(!g.vodka&&!g.found)out.push(h("div",{class:"note warn"},h("div",{class:"grow"},t("noGame")),btn(t("chooseFolder"),()=>send({cmd:"pick_folder"}))));
+  return out;
+}
+function direct(withAdd){
+  const input=k(h("input",{type:"text",placeholder:t("directHint"),"aria-label":t("directHint"),value:V.direct,maxlength:300,spellcheck:"false",
+    oninput:e=>{V.direct=e.target.value;dir()}}),"direct-"+withAdd);
+  const dir=()=>{input.dir=V.direct?"ltr":""};dir();
+  const go=()=>{if(input.value.trim())connect(input.value)};
+  input.addEventListener("keydown",e=>{if(e.key==="Enter")go()});
+  return h("div",{class:"direct"},input,
+    withAdd&&btn(t("add"),()=>{if(input.value.trim()){send({cmd:"favorite",addr:input.value.trim(),on:true});V.direct="";V.tab="all";render()}}),
+    k(btn(t("connect"),go,"primary",busy()),"direct-go"));
+}
+function drawPlay(){
+  const last=S.last&&byAddr(S.last),n=s=>s.live.info?people(s).length:-1,all=[...S.servers].filter(s=>s.saved);
+  all.sort((a,b)=>(b.live.online-a.live.online)||n(b)-n(a)||(b.favorite-a.favorite)||b.last_joined-a.last_joined);
+  const row=all.slice(0,4),feat=row.find(s=>s.addr===V.feat)||row[0],l=feat&&feat.live;
+  const tile=(key,label,ic,tab)=>k(h("button",{type:"button",class:"tile head",onclick:()=>go("servers",{tab,sort:tab==="history"?"recent":"players"})},label,icon(ic)),"tile-"+key);
+  const host=S.host.available;
+  draw($("p-play"),notes(),
+    h("div",{class:"tiles"},
+      k(h("button",{type:"button",class:"tile browse",onclick:()=>go("servers",{tab:"all",sort:"players"})},h("span",{class:"head"},two(t("browse"))),h("span",{class:"go"},icon("play"))),"tile-browse"),
+      h("div",{class:"tile"},h("div",{class:"cap"},t("lastServer")),
+        last?[h("div",{class:"row",style:"margin-top:12px"},logo(last,"mid"),h("div",{class:"grow"},h("h2",{class:"cut"},h("bdi",{},nameOf(last))),
+            h("div",{class:"small dim cut row",style:"gap:7px"},dot(last.live),last.live.info?t("nPlayers")(people(last).length):last.live.known?last.live.online?t("online"):t("offline"):t("checking")))),
+          h("div",{style:"margin-top:auto;align-self:flex-end"},k(btn(t("connect"),()=>connect(last.addr),"",busy()),"last-go"))]
+        :h("p",{class:"dim",style:"margin:auto 0"},t("noHist"))),
+      h("div",{class:"pair"},tile("fav",t("favorites"),"heart","favorites"),tile("hist",t("history"),"clock","history"))),
+    h("div",{class:"bar2"},h("h2",{},two(t("yourServers"))),feat&&k(btn(t("seeAll"),()=>go("servers",{tab:"all"}),"quiet"),"see-all")),
+    feat?h("div",{class:"top"},logo(feat,"huge"),h("div",{class:"grow"},h("h1",{class:"cut"},h("bdi",{},nameOf(feat))),
+        h("div",{class:"row dim",style:"margin:4px 0 14px"},dot(l),l.info?t("nPlayers")(people(feat).length):l.known?l.online?t("online"):t("offline"):t("checking"),
+          l.info&&l.info.tags.slice(0,3).map(x=>h("span",{class:"tag"},h("bdi",{},x)))),
+        k(btn(t("connect"),()=>connect(feat.addr),"primary big",busy()),"feat-go")))
+      :h("div",{class:"card set"},h("p",{class:"dim"},t("firstServer")),direct(false)),
+    row.length>1&&h("div",{class:"strip"},row.map(s=>k(h("button",{type:"button","aria-pressed":String(s===feat),onclick:()=>{V.feat=s.addr;render()}},logo(s),h("bdi",{class:"cut"},nameOf(s))),"feat-"+s.addr))),
+    feat&&h("div",{class:"low"+(host?"":" one")},
+      h("div",{class:"card"},h("h2",{style:"margin-bottom:10px"},two(t("fullest"))),
+        all.slice(0,3).map((s,i)=>k(h("button",{type:"button",class:"rank",onclick:()=>go("servers",{sel:s.addr,tab:"all"})},h("span",{class:"n"},i+1),logo(s),h("span",{class:"grow cut",style:"font-weight:600"},h("bdi",{},nameOf(s))),count(s.live)),"rank-"+s.addr))),
+      host&&k(h("button",{type:"button",class:"tile make",onclick:()=>go("host")},h("h2",{},two(t("makeServer"))),h("span",{class:"dim"},t("makeNote"))),"make")));
+}
+function personRow(name,s,stranger){
+  return h("div",{class:"person"},face(name,s?"":"off",s?"on":""),
+    h("div",{class:"grow"},h("div",{class:"cut",style:"font-weight:600"},h("bdi",{},name)),!stranger&&h("div",{class:"small dim cut"},s?h("bdi",{},nameOf(s)):t("notSeen"))),
+    stranger?(name.toLowerCase()===S.player.toLowerCase()?h("span",{class:"small dim"},t("you")):!isFriend(name)&&k(btn(t("add"),()=>send({cmd:"add_friend",name}),"quiet"),"addp-"+s.addr+name))
+      :[s&&k(btn(t("connect"),()=>connect(s.addr),"",busy()),"join-"+name),
+        k(h("button",{type:"button",class:"icon","aria-label":t("unfriend"),title:t("unfriend"),onclick:()=>send({cmd:"remove_friend",name})},icon("x")),"del-"+name)]);
+}
+function drawSide(){
+  const side=$("side"),two_=V.page==="play";
+  side.hidden=!two_;$("body").className=two_?"two":"";
+  if(!two_)return;
+  if(!V.social){
+    const o=S.host,u=S.update,state={idle:"",checking:t("upChecking"),up_to_date:t("upLatest"),failed:t("upFail"),available:t("upReady"),installing:t("upReady"),restart:t("upReady")}[u.state],b=S.bridge&&S.bridge.connected;
+    draw(side,o.available&&h("div",{class:"card set"},h("div",{class:"row"},h("h2",{class:"grow"},t("host")),h("i",{class:"dot "+(o.running?"on":o.busy?"wait":"")}),h("span",{class:"small dim"},o.running?t("online"):o.busy?t(o.busy):t("stoppedShort"))),
+        h("p",{class:"dim small"},o.running&&o.live?t("nPlayers")(o.live.info?o.live.info.players.length:0):t("makeNote")),k(btn(t("manage"),()=>go("host")),"manage")),
+      h("div",{class:"card set"},h("h2",{},t("status")),
+        h("div",{class:"row"},h("i",{class:"dot "+(S.game.running?"on":"")}),S.game.running?t("gameOn"):t("gameOff")),
+        h("div",{class:"row"},h("i",{class:"dot "+(b?"on":"")}),b?t("inServer"):t("notInServer")),
+        h("div",{class:"row"},h("i",{class:"dot "+(u.state==="up_to_date"?"on":u.state==="failed"?"off":"wait")}),ltr("v"+S.version),h("span",{class:"dim"},state))));
+    return;
+  }
+  const add=()=>{const v=V.friend.trim();if(v){V.friend="";send({cmd:"add_friend",name:v});render()}};
+  const input=k(h("input",{type:"text",maxlength:32,placeholder:t("friendHint"),"aria-label":t("friendHint"),value:V.friend,oninput:e=>{V.friend=e.target.value}}),"friend");
+  input.addEventListener("keydown",e=>{if(e.key==="Enter"){input.value="";add()}});
+  const seg=(v,label)=>k(h("button",{type:"button",class:"head","aria-pressed":String(V.stab===v),onclick:()=>{V.stab=v;render()}},label),"stab-"+v);
+  const at=S.friends.map(n=>[n,whereIs(n)]).sort((a,b)=>a[0].localeCompare(b[0])),on=at.filter(x=>x[1]),off=at.filter(x=>!x[1]);
+  const full=S.servers.filter(s=>people(s).length),mute=S.servers.some(s=>s.live.online&&!s.live.info);
+  const cap=(x,n)=>h("div",{class:"cap"},x," ",ltr(n));
+  draw(side,h("div",{class:"card social"},h("div",{class:"stabs"},seg("friends",t("friends")),seg("now",t("nowOn"))),
+    h("div",{class:"people","data-scroll":"people"},
+      V.stab==="friends"?[h("div",{class:"row"},input,k(btn(t("add"),()=>{input.value="";add()}),"friend-add")),
+          on.length>0&&cap(t("fIn"),on.length),on.map(([n,s])=>personRow(n,s)),off.length>0&&cap(t("fOut"),off.length),off.map(([n])=>personRow(n)),
+          !at.length&&h("p",{class:"dim small"},t("noFriends"))]
+        :[full.map(s=>[h("div",{class:"row"},logo(s),h("div",{class:"grow"},h("div",{class:"cut",style:"font-weight:600"},h("bdi",{},nameOf(s))),h("div",{class:"small dim"},t("nPlayers")(people(s).length))),k(btn(t("connect"),()=>connect(s.addr),"",busy()),"now-"+s.addr)),people(s).map(p=>personRow(p,s,true))]),
+          !full.length&&h("p",{class:"dim small"},t("nobody"))],
+      mute&&h("p",{class:"dim small"},t("muteServers")))));
+}
+function listed(){
+  const q=V.find.trim().toLowerCase();
+  let l=S.servers.filter(s=>V.tab==="all"||(V.tab==="favorites"?s.favorite:s.last_joined>0));
+  const total=l.length;
+  if(q)l=l.filter(s=>(s.name+" "+s.addr+" "+(s.live.info?s.live.info.name+" "+s.live.info.tags.join(" "):"")).toLowerCase().includes(q));
+  const n=s=>s.live.info?s.live.info.players.length:-1,up=s=>s.live.online?1:0;
+  const by={players:(a,b)=>n(b)-n(a),ping:(a,b)=>a.live.ping_ms-b.live.ping_ms,name:(a,b)=>nameOf(a).localeCompare(nameOf(b)),recent:(a,b)=>b.last_joined-a.last_joined}[V.sort];
+  l.sort((a,b)=>(V.sort==="name"||V.sort==="recent"?0:up(b)-up(a))||by(a,b)||nameOf(a).localeCompare(nameOf(b)));
+  return[l,total];
+}
+function up(s){const d=Math.floor(s/86400),o=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return d?`${d}${t("day")} ${o}${t("hour")}`:o?`${o}${t("hour")} ${m}${t("min")}`:`${m}${t("min")}`}
+function copy(x){navigator.clipboard.writeText(x).then(()=>toast("ok",t("copied")),()=>toast("error",x))}
+function details(s){
+  if(!s)return h("div",{class:"card dim"},t("pick"));
+  const i=s.live.info;
+  const name=k(h("input",{type:"text",maxlength:64,value:s.name}),"name-"+s.addr);
+  return h("div",{class:"card detail"},
+    h("div",{},h("div",{class:"row"},dot(s.live),h("h2",{class:"grow cut"},h("bdi",{},nameOf(s)))),
+      i&&i.description&&h("p",{class:"dim",style:"margin-top:8px;overflow-wrap:anywhere"},h("bdi",{},i.description))),
+    btn(t("connect"),()=>connect(s.addr),"primary big",busy()),
+    s.live.online&&!i&&h("p",{class:"small dim"},t("oldServer")),
+    i&&h("div",{},h("div",{class:"small dim",style:"margin-bottom:6px"},t("players")," ",count(s.live)),
+      i.players.length?h("div",{class:"players","data-scroll":"players"},i.players.map(p=>h("span",{},h("bdi",{},p)))):h("div",{class:"small"},t("nobody"))),
+    h("div",{class:"small"},h("div",{class:"dim"},t("address")),ltr(s.addr),
+      i&&h("div",{class:"dim",style:"margin-top:6px"},t("version")," ",ltr(i.version)," · ",t("uptime")," ",up(i.uptime_secs))),
+    h("div",{class:"tools"},!/^(127\.|localhost)/.test(s.addr)&&btn(t("copyInvite"),()=>copy(s.invite)),s.discord&&btn(t("discord"),()=>send({cmd:"open_discord",addr:s.addr}))),
+    s.saved&&h("label",{class:"f small"},h("span",{class:"dim"},t("rename")),h("div",{class:"row"},name,btn(t("save"),()=>{send({cmd:"save_server",addr:s.addr,name:name.value})}))),
+    s.saved&&btn(t("remove"),()=>{V.sel=null;send({cmd:"remove_server",addr:s.addr})},"quiet"));
+}
+function drawServers(){
+  const[l,total]=listed();
+  const seg=(v,label)=>k(h("button",{type:"button","aria-pressed":String(V.tab===v),onclick:()=>{V.tab=v;V.sort=v==="history"?"recent":"players";render()}},label),"tab-"+v);
+  const find=k(h("input",{type:"text",class:"find",placeholder:t("search"),"aria-label":t("search"),value:V.find,oninput:e=>{V.find=e.target.value;render()}}),"find");
+  const sort=k(h("select",{"aria-label":t("sort"),onchange:e=>{V.sort=e.target.value;render()}},
+    [["players","byPlayers"],["ping","byPing"],["name","byName"],["recent","byRecent"]].map(([v,x])=>h("option",{value:v,selected:V.sort===v},t(x)))),"sort");
+  draw($("p-servers"),notes(),direct(true),
+    h("div",{class:"tools"},h("div",{class:"seg"},seg("all",t("all")),seg("favorites",t("favorites")),seg("history",t("history"))),find,sort,
+      btn(t("refresh"),()=>send({cmd:"refresh"})),V.tab==="history"&&total>0&&btn(t("clearHistory"),()=>send({cmd:"clear_history"}),"quiet")),
+    h("div",{class:"split"},
+      l.length?h("div",{class:"list"},l.map(s=>serverRow(s,true))):h("div",{class:"empty"},total?t("noMatch"):V.tab==="favorites"?t("noFav"):V.tab==="history"?t("noHist"):t("noServers")),
+      details(V.sel&&byAddr(V.sel))));
+}
+function drawHost(){
+  const o=S.host,addr=o.lan&&`${o.lan}:${o.port}`;
+  const port=k(h("input",{type:"text",inputmode:"numeric",maxlength:5,class:"num",style:"width:120px",value:V.port??o.port,disabled:o.running||!!o.busy,oninput:e=>{V.port=e.target.value}}),"port");
+  draw($("p-host"),h("div",{},h("h1",{},t("host")),h("p",{class:"dim"},t("hostIntro"))),
+    h("div",{class:"card set"},
+      h("div",{class:"row"},h("i",{class:"dot "+(o.running?"on":o.busy?"wait":"")}),h("h2",{class:"grow"},o.running?t("hostRunning"):o.busy?t(o.busy):t("hostStopped")),
+        o.running&&o.live&&h("span",{class:"small"},t("players")," ",count(o.live))),
+      h("div",{class:"row"},h("label",{class:"row"},t("port"),port),
+        o.running?btn(t("stop"),()=>send({cmd:"host_stop"}),"",!!o.busy):btn(t("start"),()=>send({cmd:"host_start",port:Math.min(65535,Math.max(0,parseInt(port.value)||0))}),"primary",!!o.busy),
+        o.running&&btn(t("joinMine"),()=>connect(`127.0.0.1:${o.port}`),"primary",busy())),
+      o.running&&addr&&h("div",{},h("div",{class:"row"},h("span",{class:"dim"},t("lan")),ltr(addr),btn(t("copyInvite"),()=>copy("rfo://connect/"+addr))),h("p",{class:"small dim",style:"margin-top:8px"},t("hostNet")))));
+}
+function toggle(label,on,cmd,key,note){
+  return h("div",{class:"line"},h("div",{},label,note&&h("div",{class:"small dim"},note)),
+    k(h("button",{type:"button",class:"sw",role:"switch","aria-checked":String(on),"aria-label":label,onclick:()=>send({cmd,[key]:!on})}),"sw-"+key));
+}
+function drawSettings(){
+  const p=S.prefs,c=S.cfg,u=S.update;
+  const name=k(h("input",{type:"text",maxlength:32,value:S.player}),"player");
+  name.addEventListener("keydown",e=>{if(e.key==="Enter")send({cmd:"set_player",name:name.value})});
+  const lang=v=>k(h("button",{type:"button","aria-pressed":String(S.lang===v),onclick:()=>send({cmd:"set_prefs",lang:v})},v==="ar"?"العربية":"English"),"lang-"+v);
+  const game=k(h("input",{type:"text",class:"ltr",value:c.game_exe,spellcheck:"false"}),"gx"),engine=k(h("input",{type:"text",class:"ltr",value:c.engine_exe,spellcheck:"false"}),"ex");
+  const dlls=k(h("textarea",{class:"ltr",rows:3,spellcheck:"false"},c.extra_dlls.join("\n")),"dl");
+  const adv=$("adv"),open=adv&&adv.open;
+  const state={idle:"",checking:t("upChecking"),up_to_date:t("upLatest"),failed:t("upFail")}[u.state];
+  const again=Date.now()-V.reset<4000;
+  draw($("p-settings"),h("h1",{},t("settings")),updateNote(),
+    h("div",{class:"card set"},h("h2",{},t("player")),h("label",{class:"f"},h("span",{class:"dim small"},t("playerName")),
+      h("div",{class:"row"},name,btn(t("save"),()=>send({cmd:"set_player",name:name.value})))),h("p",{class:"small dim"},t("playerNote"))),
+    h("div",{class:"card set"},h("h2",{},t("launcher")),
+      h("div",{class:"line"},t("language"),h("div",{class:"seg"},lang("ar"),lang("en"))),
+      toggle(t("autoUpdate"),p.auto_update,"set_prefs","auto_update"),toggle(t("minimize"),p.minimize_on_join,"set_prefs","minimize_on_join"),toggle(t("links"),p.links,"set_prefs","links"),
+      h("div",{class:"line"},h("div",{},ltr("v"+S.version)," ",h("span",{class:"dim"},state),u.state==="failed"&&h("div",{class:"small dim ltr"},u.detail)),
+        btn(t("upCheck"),()=>send({cmd:"check_update"}),"",["checking","installing","restart"].includes(u.state)))),
+    h("div",{class:"card set"},h("h2",{},t("inTheGame")),toggle(t("ambient"),c.suppress_ambient,"set_game","suppress_ambient",t("restartGame")),toggle(t("clothes"),c.sync_clothing,"set_game","sync_clothing",t("restartGame")),
+      h("div",{class:"line"},h("div",{},t("folder"),h("div",{class:"small dim"},S.game.found?ltr(S.game.folder||""):t("notFound"))),btn(t("change"),()=>send({cmd:"pick_folder"})))),
+    h("div",{class:"card set"},h("h2",{},t("trouble")),h("div",{class:"tools"},
+      btn(t("copyReport"),()=>send({cmd:"report"})),btn(t("openLogs"),()=>send({cmd:"open",what:"logs"})),S.game.vodka&&btn(t("openMods"),()=>send({cmd:"open",what:"mods"})),btn(t("openConfig"),()=>send({cmd:"open",what:"config"})),
+      k(btn(again?t("resetAsk"):t("resetCfg"),()=>{if(Date.now()-V.reset<4000){V.reset=0;send({cmd:"reset_config"})}else{V.reset=Date.now();setTimeout(()=>{if(V.page==="settings")render()},4100)}render()},"quiet"),"reset")),
+      h("p",{class:"small dim"},t("reportNote"))),
+    h("details",{class:"card",id:"adv",open},h("summary",{},t("advanced")),h("div",{class:"set"},
+      toggle(t("autoInject"),c.auto_inject_bridge,"set_game","auto_inject_bridge"),
+      h("label",{class:"f small"},t("gameExe"),game),h("label",{class:"f small"},t("engineExe"),engine),h("label",{class:"f small"},t("extraDlls"),dlls),
+      h("div",{},btn(t("save"),()=>send({cmd:"set_paths",game_exe:game.value,engine_exe:engine.value,extra_dlls:dlls.value.split("\n")})))))); 
+}
+function drawLog(){
+  const old=$("logbox"),end=!old||old.scrollTop+old.clientHeight>=old.scrollHeight-30,top=old?old.scrollTop:0;
+  draw($("p-log"),h("div",{class:"row"},h("h1",{class:"grow"},t("log")),btn(t("copyReport"),()=>send({cmd:"report"})),btn(t("openLogs"),()=>send({cmd:"open",what:"logs"}))),h("pre",{id:"logbox",tabindex:0},LOG.join("\n")));
+  const box=$("logbox");box.scrollTop=end?box.scrollHeight:top;
+}
+function drawOverlay(){
+  const j=S.joining,box=$("overlay");
+  const veil=(label,...kids)=>h("div",{class:"veil"},h("div",{class:"dialog",tabindex:-1,role:"dialog","aria-modal":"true","aria-label":label},...kids));
+  if(j&&!(j.stage==="in_game"&&!j.failure)){
+    const order=["server","files","game","connect"],at=order.indexOf(j.stage),s=byAddr(j.addr),f=j.failure;
+    const hint=x=>f?null:x==="game"&&S.game.vodka?t("pressPlay"):x==="connect"?(j.slow?t("slow"):t("waitGame")):null;
+    const e=f&&(T[S.lang].err[f.code]||[f.code,""]);
+    draw(box,veil(t("joining"),
+      h("div",{class:"meet"},face(S.player),h("hr"),logo(s||{addr:j.addr,name:""},"mid")),
+      h("div",{},h("div",{class:"dim small"},t("joining")),h("h1",{class:"cut"},h("bdi",{},s?nameOf(s):j.addr))),
+      h("ol",{class:"steps"},order.map((x,i)=>h("li",{class:i<at?"done":i===at?(f?"fail":"now"):""},h("span",{class:"k"},i<at?"✓":i===at&&f?"!":""),h("div",{},t("s_"+x),i===at&&hint(x)&&h("small",{},hint(x)))))),
+      f&&h("div",{class:"why",role:"alert"},h("div",{class:"row"},h("b",{class:"grow"},e[0]),h("span",{class:"small dim ltr"},f.code)),h("div",{},e[1]),f.detail&&h("div",{class:"small",dir:"auto",style:"overflow-wrap:anywhere"},f.detail)),
+      f?h("div",{class:"row"},k(btn(t("retry"),()=>connect(j.addr),"primary"),"retry"),
+          f.code==="E02"&&S.update.state==="available"&&btn(t("upNow"),()=>{send({cmd:"dismiss_join"});send({cmd:"install_update"})}),
+          f.code==="E03"&&btn(t("chooseFolder"),()=>{send({cmd:"dismiss_join"});send({cmd:"pick_folder"})}),
+          k(btn(t("close"),()=>send({cmd:"dismiss_join"}),"quiet"),"close"))
+       :h("div",{},k(btn(t("cancel"),()=>send({cmd:"cancel"})),"cancel")),
+      !f&&h("div",{class:"bar"},h("i",{style:`width:${(Math.max(0,at)+1)*20}%`}))));
+  }else if(S.link&&!busy()){
+    const s=byAddr(S.link);
+    draw(box,veil(t("linkTitle"),h("div",{},h("div",{class:"dim small"},t("linkTitle")),h("h1",{class:"cut"},h("bdi",{},s?nameOf(s):S.link)),ltr(S.link,"dim")),
+      h("p",{},t("linkAsk")),s&&h("div",{class:"row"},dot(s.live),s.live.known?s.live.online?t("online"):t("offline"):t("checking"),s.live.info&&h("span",{class:"dim"},t("players")," ",count(s.live))),
+      h("div",{class:"row"},k(btn(t("connect"),()=>connect(S.link),"primary"),"link-go"),k(btn(t("later"),()=>send({cmd:"dismiss_link"}),"quiet"),"link-no"))));
+  }else{draw(box);return}
+  /* Not a button: the window can come to the front while the player is pressing keys. */
+  if(!box.contains(document.activeElement))box.querySelector(".dialog").focus();
+}
+const PAGES={play:drawPlay,servers:drawServers,host:drawHost,settings:drawSettings,log:drawLog};
+function render(){
+  if(!S)return;
+  if(V.page==="host"&&!S.host.available)V.page="play";
+  const j=S.joining;if(j&&!j.failure&&j.stage==="in_game")V.hideGame=true;
+  document.documentElement.lang=S.lang;document.documentElement.dir=S.lang==="ar"?"rtl":"ltr";
+  for(const p of Object.keys(PAGES))$("p-"+p).hidden=p!==V.page;
+  document.documentElement.dataset.theme=S.prefs.theme;
+  drawNav();PAGES[V.page]();drawSide();drawOverlay();
+  /* The window's own buttons keep working behind a dialog. */
+  for(const x of["tabs","acts","body"])$(x).inert=!!$("overlay").firstChild;
+}
+function toast(kind,text){
+  const e=h("div",{class:"toast "+kind},h("bdi",{},text));$("toasts").append(e);setTimeout(()=>e.remove(),kind==="error"?7000:3000);
+  while($("toasts").children.length>4)$("toasts").firstChild.remove();
+}
+function receive(m){
+  if(m.type==="state"){S=m;render()}
+  else if(m.type==="log"){LOG=m.lines;if(S&&V.page==="log")drawLog()}
+  else if(m.type==="toast")toast(m.kind,(t("toast")[m.key]||m.key)+(m.detail?": "+m.detail:""));
+  else if(m.type==="report")copy(m.text);
+}
+document.addEventListener("keydown",e=>{
+  if(e.key!=="Escape"||!S)return;
+  if(S.joining&&S.joining.failure)send({cmd:"dismiss_join"});else if(S.link&&!busy())send({cmd:"dismiss_link"});
+});
+if(window.chrome&&window.chrome.webview){window.chrome.webview.addEventListener("message",e=>receive(e.data));send({cmd:"ready"})}
+</script>
+</body>
+</html>

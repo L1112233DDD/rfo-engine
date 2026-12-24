@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><style>
+html,body{margin:0;height:100%;background:transparent;overflow:hidden}
+iframe{position:fixed;inset:0;width:100%;height:100%;border:0;background:transparent;visibility:hidden;pointer-events:none}
+iframe.on{visibility:visible}
+iframe.focus{pointer-events:auto;z-index:1}
+</style></head><body><script>
+const frames = new Map();
+const on = {
+  pages(m) {
+    for (const f of frames.values()) f.el.remove();
+    frames.clear();
+    for (const p of m.pages) {
+      const el = document.createElement('iframe');
+      const f = { el, origin: new URL(p.url).origin, queue: [] };
+      el.allow = 'autoplay';
+      el.onload = () => { const q = f.queue || []; f.queue = null; q.forEach((d) => post(f, d)); };
+      el.src = p.url;
+      frames.set(p.resource, f);
+      document.body.append(el);
+    }
+  },
+  send(m, f) { f.queue ? f.queue.push(m.data) : post(f, m.data); },
+  show(m, f) { f.el.classList.toggle('on', m.visible); },
+  focus(m) {
+    for (const [name, f] of frames) f.el.classList.toggle('focus', name === m.resource);
+    const f = frames.get(m.resource);
+    if (f) f.el.contentWindow.focus();
+  },
+};
+function post(f, data) { f.el.contentWindow.postMessage(data, f.origin); }
+chrome.webview.addEventListener('message', ({ data: m }) => {
+  const f = frames.get(m.resource);
+  if (f || m.type === 'pages' || m.type === 'focus') on[m.type](m, f);
+});
+</script></body></html>

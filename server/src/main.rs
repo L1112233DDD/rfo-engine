@@ -1,6 +1,7 @@
 ﻿mod admin;
 mod db;
 mod guard;
+mod info;
 mod kv;
 mod lua_rt;
 mod web;
@@ -383,7 +384,6 @@ async fn main() -> Result<()> {
             warn!("connection cap {MAX_CONNECTIONS} reached, dropping {peer_addr}");
             continue;
         };
-        info!("incoming {peer_addr}");
         let peers = peers.clone();
         let admin = admin.clone();
         let world = world.clone();
@@ -758,9 +758,22 @@ async fn handle_client(
     socket.set_nodelay(true).ok();
     let (mut reader, mut socket) = socket.into_split();
     // 5-second strict pre-Hello timeout prevents idle socket / port-scanner task leaks!
-    let first = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut reader, MAX_HELLO_BYTES))
-        .await
-        .context("hello handshake timeout")??;
+    let mut prefix = [0u8; 4];
+    let first = tokio::time::timeout(Duration::from_secs(5), async {
+        reader.read_exact(&mut prefix).await.context("read len")?;
+        // As a frame length this would be half a gigabyte, so no game client sends it.
+        if prefix == *info::HTTP_GET {
+            return Ok(None);
+        }
+        read_payload(&mut reader, prefix, MAX_HELLO_BYTES).await.map(Some)
+    })
+    .await
+    .context("hello handshake timeout")??;
+    let Some(first) = first else {
+        let players = peers.lock().await.values().map(|p| p.name.clone()).collect();
+        return info::serve(&mut reader, &mut socket, players, admin.started_at.elapsed()).await;
+    };
+    info!("incoming {addr}");
     let (name, protocol, client_token) = match decode::<ClientMsg>(&first).context("invalid hello")? {
         ClientMsg::Hello {
             protocol,
@@ -952,9 +965,8 @@ async fn handle_client(
     let session = async {
         write_frame(&mut socket, &encode(&welcome)?).await?;
         write_frame(&mut socket, &encode(&ServerMsg::RoleAssigned { role: role.clone() })?).await?;
-        let client_scripts = admin.lua.client_scripts();
-        if !client_scripts.is_empty() {
-            write_frame(&mut socket, &encode(&ServerMsg::ClientResources { scripts: client_scripts })?).await?;
+        if let Some(resources) = admin.lua.client_resources() {
+            write_frame(&mut socket, &encode(&resources)?).await?;
         }
         let _ = tx.send(encode(&ServerMsg::PlayerJoined {
             id,
@@ -1750,7 +1762,10 @@ async fn touch(id: Uuid, peers: &Peers) {
 async fn read_frame(socket: &mut OwnedReadHalf, max_len: usize) -> Result<Vec<u8>> {
     let mut len_buf = [0u8; 4];
     socket.read_exact(&mut len_buf).await.context("read len")?;
-    let len = u32::from_le_bytes(len_buf) as usize;
+    read_payload(socket, len_buf, max_len).await
+}
+async fn read_payload(socket: &mut OwnedReadHalf, prefix: [u8; 4], max_len: usize) -> Result<Vec<u8>> {
+    let len = u32::from_le_bytes(prefix) as usize;
     if len == 0 || len > max_len {
         anyhow::bail!("bad frame len {len}");
     }
