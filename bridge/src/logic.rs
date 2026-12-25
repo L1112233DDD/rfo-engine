@@ -172,6 +172,90 @@ pub fn catch_up_rate(behind_m: f32) -> f32 {
 /// Below this a walking replica closes the gap with its legs; above it a push helps.
 pub const PUSH_M: f32 = 1.2;
 
+/// The group a replica is put in for PvP, the body's own group and what it is now: `None` when nothing is to change.
+/// Outside PvP the body gets back the group it came with.
+pub fn side_for(pvp: bool, foe_group: u32, home: Option<u32>, now: Option<u32>) -> Option<u32> {
+    let to = if pvp { Some(foe_group) } else { home };
+    to.filter(|g| Some(*g) != now)
+}
+
+/// Closer than this the legs alone keep a replica in place.
+pub const FOLLOW_CLOSE_M: f32 = 0.35;
+/// A push that holds never lets the gap grow this far: from here the body itself is moved, until it is close again.
+pub const FOLLOW_GLIDE_M: f32 = 1.0;
+/// How much of the gap is closed per second.
+const FOLLOW_GAIN: f32 = 6.0;
+/// The most a correction adds, in m/s.
+const FOLLOW_MAX_MPS: f32 = 12.0;
+const FOLLOW_FRAME_S: f32 = 1.0 / 30.0;
+const FOLLOW_FRAME_MAX_S: f32 = 0.1;
+
+/// What a frame does about a replica that is not where its owner is. Lengths in metres, east and north.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum FollowStep {
+    /// Near enough: the walk task does it.
+    Legs,
+    /// A velocity for this frame, the owner's own plus a pull towards them.
+    Push { vx: f32, vy: f32 },
+    /// The body is moved by this much, and by `part` of the gap in height.
+    Glide { dx: f32, dy: f32, part: f32 },
+}
+
+/// Keeps a replica on foot at its owner's place in every frame, whatever its tasks make of it.
+/// Level 1 pushes only; level 2 also moves the body when the push did not close the gap.
+#[derive(Default)]
+pub struct Follow {
+    gliding: bool,
+    last_ms: Option<u64>,
+    /// Where the body was when it was last pushed, with what, and when.
+    pushed: Option<((f32, f32), (f32, f32), u64)>,
+}
+
+impl Follow {
+    /// `gap` is from the replica to its owner, `vel` the owner's velocity in m/s.
+    pub fn step(&mut self, now: u64, gap: (f32, f32), vel: (f32, f32), level: u8) -> FollowStep {
+        let dt = match self.last_ms.replace(now) {
+            Some(last) if now > last && now - last <= 250 => ((now - last) as f32 / 1000.0).min(FOLLOW_FRAME_MAX_S),
+            _ => FOLLOW_FRAME_S,
+        };
+        let d = gap.0.hypot(gap.1);
+        if !d.is_finite() || !vel.0.is_finite() || !vel.1.is_finite() || d <= FOLLOW_CLOSE_M {
+            self.gliding = false;
+            return FollowStep::Legs;
+        }
+        self.gliding = level >= 2 && (self.gliding || d > FOLLOW_GLIDE_M);
+        let pull = (d * FOLLOW_GAIN).min(FOLLOW_MAX_MPS);
+        if self.gliding {
+            let step = (pull * dt).min(d);
+            return FollowStep::Glide { dx: gap.0 / d * step, dy: gap.1 / d * step, part: step / d };
+        }
+        FollowStep::Push { vx: vel.0 + gap.0 / d * pull, vy: vel.1 + gap.1 / d * pull }
+    }
+
+    /// Note a push, to see in the next frame what it did.
+    pub fn pushed(&mut self, now: u64, at: (f32, f32), v: (f32, f32)) {
+        self.pushed = Some((at, v, now));
+    }
+
+    /// How much of the last push the body really moved along it: 1.0 is all of it, 0.0 nothing.
+    pub fn push_gain(&mut self, now: u64, at: (f32, f32)) -> Option<f32> {
+        let (from, v, when) = self.pushed.take()?;
+        let dt = now.saturating_sub(when) as f32 / 1000.0;
+        let speed = v.0.hypot(v.1);
+        if !(0.005..=0.25).contains(&dt) || speed < 0.5 {
+            return None;
+        }
+        let along = ((at.0 - from.0) * v.0 + (at.1 - from.1) * v.1) / speed;
+        let gain = along / (speed * dt);
+        gain.is_finite().then_some(gain.clamp(-2.0, 4.0))
+    }
+
+    /// The body was put somewhere, or something else moves it now.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// An owned NPC with nothing happening to it goes back to the game after this long.
 pub const NPC_CALM_MS: u64 = 15_000;
 
@@ -1001,6 +1085,11 @@ pub struct ReplicaPed {
     pub health: ReadyGate,
     pub move_task: TaskThrottle,
     pub warp: WarpGate,
+    pub follow: Follow,
+    /// The body whose side was last set, and whether it was made a foe.
+    pub foe: Option<([u64; 2], bool)>,
+    /// The body and the relationship group it came with, to give it back after PvP.
+    pub home_group: Option<([u64; 2], u32)>,
 }
 
 impl Default for ReplicaPed {
@@ -1022,6 +1111,9 @@ impl Default for ReplicaPed {
             health: ReadyGate::default(),
             move_task: TaskThrottle::default(),
             warp: WarpGate::default(),
+            follow: Follow::default(),
+            foe: None,
+            home_group: None,
         }
     }
 }
@@ -1566,6 +1658,85 @@ mod tests {
         assert!(w.should_warp(3_302, 0.0, 4.0));
         assert_eq!(goto_lead_m(0), 0.0);
         assert!((1..=3).all(|m| goto_lead_m(m) > goto_reissue_m(m)) && goto_lead_m(3) > goto_lead_m(2));
+    }
+
+    /// An owner who runs at 6 m/s and turns round every two seconds, and a replica whose legs do 80% of that.
+    /// `push_holds`: whether the game lets a velocity move the body. Returns the largest gap after the first second.
+    fn chase(level: u8, push_holds: bool) -> f32 {
+        let (mut owner, mut body, mut worst) = (0.0f32, 0.0f32, 0.0f32);
+        let mut f = Follow::default();
+        for frame in 0..600u64 {
+            let now = frame * 33;
+            let v = if (now / 2000) % 2 == 0 { 6.0 } else { -6.0 };
+            owner += v * 0.033;
+            let gap = owner - body;
+            let legs = gap.signum() * 4.8 * 0.033;
+            body += match if level == 0 { FollowStep::Legs } else { f.step(now, (gap, 0.0), (v, 0.0), level) } {
+                FollowStep::Push { vx, .. } if push_holds => vx * 0.033,
+                FollowStep::Glide { dx, .. } => legs.clamp(-gap.abs(), gap.abs()) + dx,
+                _ => legs.clamp(-gap.abs(), gap.abs()),
+            };
+            if now > 1000 {
+                worst = worst.max((owner - body).abs());
+            }
+        }
+        worst
+    }
+
+    #[test]
+    fn a_replica_stays_with_its_owner_whichever_way_the_game_lets_it_be_moved() {
+        assert!(chase(0, false) > 2.0, "legs alone fall behind: {}", chase(0, false));
+        assert!(chase(1, true) < 0.6, "a push that holds: {}", chase(1, true));
+        assert!(chase(2, true) < 0.6, "{}", chase(2, true));
+        assert!(chase(2, false) < 1.1, "a push the game ignores: {}", chase(2, false));
+        assert!(chase(1, false) > 2.0, "level 1 has nothing else");
+    }
+
+    #[test]
+    fn follow_pushes_first_and_moves_the_body_only_when_that_did_not_help() {
+        let mut f = Follow::default();
+        assert_eq!(f.step(0, (0.2, 0.1), (3.0, 0.0), 2), FollowStep::Legs);
+        let FollowStep::Push { vx, vy } = f.step(33, (0.5, 0.0), (3.0, 0.0), 2) else { panic!() };
+        assert!((vx - 6.0).abs() < 1e-3 && vy == 0.0, "the owner's speed and six times the gap: {vx}");
+        assert!(matches!(f.step(66, (0.9, 0.0), (0.0, 0.0), 2), FollowStep::Push { .. }), "not yet");
+        let FollowStep::Glide { dx, dy, part } = f.step(100, (1.5, 0.0), (0.0, 0.0), 2) else { panic!() };
+        assert!(dx > 0.0 && dx <= 1.5 && dy == 0.0 && (part - dx / 1.5).abs() < 1e-4);
+        assert!(matches!(f.step(433, (0.6, 0.0), (0.0, 0.0), 2), FollowStep::Glide { .. }), "until it is there");
+        assert_eq!(f.step(466, (0.3, 0.0), (0.0, 0.0), 2), FollowStep::Legs);
+        assert!(matches!(f.step(500, (0.6, 0.0), (0.0, 0.0), 2), FollowStep::Push { .. }), "and from the start again");
+        let FollowStep::Glide { dx, .. } = f.step(533, (6.0, 0.0), (0.0, 0.0), 2) else { panic!() };
+        assert!(dx <= 12.0 * 0.034, "never faster than the limit: {dx}");
+        let mut one = Follow::default();
+        assert!(matches!(one.step(0, (5.0, 0.0), (0.0, 0.0), 1), FollowStep::Push { .. }), "level 1 only pushes");
+        assert_eq!(one.step(33, (f32::NAN, 0.0), (0.0, 0.0), 2), FollowStep::Legs);
+        let FollowStep::Glide { dx, .. } = Follow::default().step(9, (3.0, 0.0), (0.0, 0.0), 2) else { panic!() };
+        assert!((dx - 12.0 / 30.0).abs() < 1e-3, "a first frame counts as one of thirty a second: {dx}");
+    }
+
+    #[test]
+    fn a_replica_is_a_foe_in_pvp_and_gets_its_own_side_back() {
+        assert_eq!(side_for(true, 7, Some(3), Some(3)), Some(7));
+        assert_eq!(side_for(true, 7, Some(3), Some(7)), None, "already one");
+        assert_eq!(side_for(false, 7, Some(3), Some(7)), Some(3));
+        assert_eq!(side_for(false, 7, Some(3), Some(3)), None);
+        assert_eq!(side_for(false, 7, None, Some(7)), None, "nothing known to give back");
+        assert_eq!(side_for(true, 7, None, None), Some(7), "a group that cannot be read is still set");
+    }
+
+    #[test]
+    fn a_push_is_measured_by_what_the_body_did() {
+        let mut f = Follow::default();
+        assert_eq!(f.push_gain(0, (0.0, 0.0)), None);
+        f.pushed(1000, (10.0, 10.0), (6.0, 0.0));
+        let gain = f.push_gain(1033, (10.198, 10.0)).unwrap();
+        assert!((gain - 1.0).abs() < 0.01, "{gain}");
+        assert_eq!(f.push_gain(1066, (10.4, 10.0)), None, "one push, one measure");
+        f.pushed(2000, (0.0, 0.0), (0.0, 6.0));
+        assert!(f.push_gain(2033, (0.3, 0.0)).unwrap().abs() < 0.01, "sideways is not along");
+        f.pushed(3000, (0.0, 0.0), (6.0, 0.0));
+        assert_eq!(f.push_gain(3900, (5.0, 0.0)), None, "too long ago to say");
+        f.pushed(4000, (0.0, 0.0), (0.2, 0.0));
+        assert_eq!(f.push_gain(4033, (0.0, 0.0)), None, "too weak to say");
     }
 
     #[test]

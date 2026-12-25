@@ -59,6 +59,23 @@ and a menu that reads the table while it draws changes by itself; none has to be
 - Client: `rfo_ui.live(player_id, key)` in every frame, `rfo_ui.on_live(function(id, key, value) ... end)` for what is done once.
 - There already: `mode` (`story`, `pvp`), `area`, `char`, `state` (`down`), and for `"*"` `pvp` and `leader`.
 
+## Callbacks and events (`00_net`)
+
+Loaded before every other resource, on both sides. An event carries one text; a function cannot travel, so a question that needs an answer is a callback: it always ends, with the answer or with the reason there is none.
+
+| Side | Call | Meaning |
+|---|---|---|
+| client | `rfo.callback(name, text, function(ok, value) end [, timeout_ms])` | asks the server; `ok == false`: `value` is `timeout`, `unknown` or `error` |
+| server | `rfo.register_callback(name, function(player_id, player_name, text, reply) end)` | return the answer, or keep `reply` and call it later, once |
+| server | `rfo.callback(player_id, name, text, function(ok, value) end [, timeout_ms])` | asks one player; also fails with `left`; only that player's answer counts |
+| client | `rfo.register_callback(name, function(text, reply) end)` | answers the server |
+| client | `rfo.ask_until(event, text, function() return answered end [, gap_ms [, tries]])` | sends a plain event again until its answer came (3 s apart, 5 times) |
+| both | `rfo.on(name, fn)` -> handle, `rfo.off(handle)`, `rfo.emit(name, ...)`, `rfo.cancel_event()` | events between resources of one side, in registration order; one failing handler does not stop the next; `emit` returns `false` when cancelled |
+
+The default timeout is 8 s. The FiveM names exist too: `RegisterNetEvent`, `TriggerServerEvent`, `TriggerClientEvent` (`-1`: everyone), `AddEventHandler`, `RemoveEventHandler`, `TriggerEvent`, `CancelEvent`. A server net handler gets `(player_id, player_name, text)`; there is no global `source`.
+
+Limits: a client's event text over 32 KiB is refused and logged (not shortened); 45 events a second per player, more are dropped; a server event text over 200 KiB is not sent. `rfo:cb` and `rfo:cb_r` are taken. Events of `emit_client` and `emit_all_clients` reach a player in the order the script sent them.
+
 ## Server-Side Lua 5.4 API (`rfo.side == "server"`)
 - `rfo.log(msg)`
 - `rfo.broadcast(text)`

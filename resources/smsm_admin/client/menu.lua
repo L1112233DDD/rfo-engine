@@ -144,6 +144,8 @@ local state = {
     catalog = nil,
 }
 
+local ACCESS_ANSWER_MS = 5000
+
 local function say(msg, kind, icon)
     T.toast("admin", msg, kind or "accent", 3000, nil, icon)
 end
@@ -229,6 +231,7 @@ rfo.on_net("rfo:role_changed", function(new_role)
 end)
 
 rfo.on_net("smsm:access_result", function(res)
+    state.asked_ms = nil
     if res == "allow:toggle" then
         state.open = not state.open
     elseif string.sub(res, 1, 5) == "deny:" then
@@ -240,6 +243,7 @@ end)
 
 -- For the pause menu's own row.
 _G._rfo_open_admin = function()
+    state.asked_ms = rfo.now_ms()
     rfo.emit_server("smsm:check_access", "toggle")
 end
 
@@ -837,6 +841,11 @@ end
 rfo.on_tick(function()
     local st, now = game.state(), rfo.now_ms()
 
+    if state.asked_ms and now - state.asked_ms > ACCESS_ANSWER_MS then
+        state.asked_ms = nil
+        say("السيرفر ما رد على طلب القائمة — جرّب مرة ثانية", "danger", "lock")
+    end
+
     if is_admin() and state.auto_respawn and st.valid and (st.dead or st.downed) and now - state.last_respawn_ms > 3500 then
         state.last_respawn_ms = now
         rfo.emit_server("events:admin_revive", "")
@@ -862,6 +871,7 @@ rfo.on_tick(function()
                 rfo.emit_server("smsm:check_access", "verify")
             end
         else
+            state.asked_ms = now
             rfo.emit_server("smsm:check_access", "toggle")
         end
         return

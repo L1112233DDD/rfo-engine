@@ -70,7 +70,10 @@ local function set_mode(id, name, mode)
         _G._rfo_tell(id, "mode", mode)
     end
     for _, hook in ipairs(_G._rfo_mode_hooks) do
-        hook(id, name, mode)
+        local ok, err = pcall(hook, id, name, mode)
+        if not ok then
+            rfo.log("[CharSelect] a mode hook failed: " .. tostring(err))
+        end
     end
 end
 

@@ -100,6 +100,7 @@ end
 -- Messages --------------------------------------------------------------------------------------------------------
 
 rfo.on_net("phone:saved", function(payload)
+    P.got = true
     local theme, seen = tostring(payload):match("^theme=(%l+);seen=(%d+);$")
     if theme then
         L.set_theme(theme)
@@ -677,7 +678,8 @@ rfo.on_tick(function()
     local age = now() - P.news_ms
     if not P.asked then
         P.asked = true
-        rfo.emit_server("phone:get", "")
+        P.got = false
+        (rfo.ask_until or rfo.emit_server)("phone:get", "", function() return P.got end)
         ask_news()
     elseif (P.stale and age > NEWS_GAP_MS) or (P.covering and age > NEWS_MS) then
         ask_news()

@@ -14,6 +14,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::{broadcast, mpsc};
 use tracing::{info, warn};
+
+/// The text of a script's event, server to client. The player's side ends the session on a frame over 512 KiB.
+const MAX_EVENT_TO_CLIENT_BYTES: usize = 200 * 1024;
 use uuid::Uuid;
 
 /// The count hook fires every `HOOK_STEP` VM instructions; budgets are in hook units.
@@ -566,6 +569,10 @@ fn register_server_api(
                         tg.insert(id, now_ms().saturating_add(8000));
                     }
                 }
+                if payload.len() > MAX_EVENT_TO_CLIENT_BYTES {
+                    warn!("Server Lua: event '{event}' not sent, {} bytes is over {MAX_EVENT_TO_CLIENT_BYTES}", payload.len());
+                    return Ok(());
+                }
                 if let Ok(buf) = encode(&ServerMsg::LuaEvent { event, payload }) {
                     if let Ok(map) = dtx_emit.lock() {
                         if let Some(ch) = map.get(&id) {
@@ -578,12 +585,22 @@ fn register_server_api(
         })?,
     )?;
 
-    let tx_emit_all = tx.clone();
+    // Through each player's own channel, the one `emit_client` uses: two events a script sends one after the other
+    // arrive in that order, whichever of the two calls sent them.
+    let dtx_emit_all = direct_txs.clone();
     rfo.set(
         "emit_all_clients",
         lua.create_function(move |_, (event, payload): (String, String)| {
+            if payload.len() > MAX_EVENT_TO_CLIENT_BYTES {
+                warn!("Server Lua: event '{event}' not sent, {} bytes is over {MAX_EVENT_TO_CLIENT_BYTES}", payload.len());
+                return Ok(());
+            }
             if let Ok(buf) = encode(&ServerMsg::LuaEvent { event, payload }) {
-                let _ = tx_emit_all.send(buf);
+                if let Ok(map) = dtx_emit_all.lock() {
+                    for ch in map.values() {
+                        let _ = ch.send(buf.clone());
+                    }
+                }
             }
             Ok(())
         })?,
@@ -760,15 +777,112 @@ mod tests {
         exec(&rt.lua.lock().unwrap(), &format!("rfo.now_ms = function() return {ms} end")).unwrap();
     }
 
-    /// Lua events sent to one client since the last call.
+    /// Lua events sent to one client since the last call, without what `01_live` tells everybody.
     fn received(rx: &mut mpsc::UnboundedReceiver<Vec<u8>>) -> Vec<String> {
         let mut events = Vec::new();
         while let Ok(buf) = rx.try_recv() {
             if let Ok(ServerMsg::LuaEvent { event, .. }) = rfo_shared::decode(&buf[4..]) {
+                if event.starts_with("live:") {
+                    continue;
+                }
                 events.push(event);
             }
         }
         events
+    }
+
+    /// Lua events sent to one client since the last call, with their text.
+    fn received_texts(rx: &mut mpsc::UnboundedReceiver<Vec<u8>>) -> Vec<(String, String)> {
+        let mut events = Vec::new();
+        while let Ok(buf) = rx.try_recv() {
+            if let Ok(ServerMsg::LuaEvent { event, payload }) = rfo_shared::decode(&buf[4..]) {
+                events.push((event, payload));
+            }
+        }
+        events
+    }
+
+    #[test]
+    fn a_callback_always_gets_an_answer() {
+        let (rt, _, _, clients) = runtime_with_clients();
+        let id = Uuid::new_v4();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        clients.lock().unwrap().insert(id, tx);
+        let id = id.to_string();
+        set_clock(&rt, 1_000);
+        exec(
+            &rt.lua.lock().unwrap(),
+            r#"
+            rfo.register_callback("t:echo", function(_, name, text) return name .. ":" .. text end)
+            rfo.register_callback("t:later", function(_, _, _, reply) keep = reply end)
+            rfo.register_callback("t:broken", function() error("no") end)
+            "#,
+        )
+        .unwrap();
+        received_texts(&mut rx);
+        let answers = |rx: &mut mpsc::UnboundedReceiver<Vec<u8>>| -> Vec<String> {
+            received_texts(rx).into_iter().filter(|(e, _)| e == "rfo:cb_r").map(|(_, p)| p).collect()
+        };
+        rt.on_net_event(&id, "Ali", "rfo:cb", "1\nt:echo\nhi\nthere");
+        assert_eq!(answers(&mut rx), ["1\nok\nAli:hi\nthere"]);
+        rt.on_net_event(&id, "Ali", "rfo:cb", "2\nt:nobody\n");
+        assert_eq!(answers(&mut rx), ["2\nerr\nunknown"]);
+        rt.on_net_event(&id, "Ali", "rfo:cb", "3\nt:broken\n");
+        assert_eq!(answers(&mut rx), ["3\nerr\nerror"]);
+        rt.on_net_event(&id, "Ali", "rfo:cb", "4\nt:later\n");
+        assert!(answers(&mut rx).is_empty(), "the answer is kept for later");
+        exec(&rt.lua.lock().unwrap(), "keep('done') keep('twice')").unwrap();
+        assert_eq!(answers(&mut rx), ["4\nok\ndone"], "once");
+
+        // The server's own question: the player's answer, no answer in time, and a player who left.
+        exec(
+            &rt.lua.lock().unwrap(),
+            &format!(
+                r#"got = {{}}
+                for i = 1, 3 do rfo.callback("{id}", "t:ask", "q", function(ok, v) got[i] = tostring(ok) .. ":" .. v end, 500) end"#
+            ),
+        )
+        .unwrap();
+        let asked: Vec<String> = received_texts(&mut rx).into_iter().filter(|(e, _)| e == "rfo:cb").map(|(_, p)| p).collect();
+        assert_eq!(asked.len(), 3);
+        let first = asked[0].split('\n').next().unwrap().to_string();
+        rt.on_net_event(&Uuid::new_v4().to_string(), "Omar", "rfo:cb_r", &format!("{first}\nok\nnot mine"));
+        rt.on_net_event(&id, "Ali", "rfo:cb_r", &format!("{first}\nok\nyes"));
+        rt.on_net_event(&id, "Ali", "rfo:cb_r", &format!("{first}\nok\nagain"));
+        set_clock(&rt, 1_600);
+        rt.on_tick(1_600);
+        let got: String = rt.lua.lock().unwrap().load("return table.concat(got, ' ')").eval().unwrap();
+        assert_eq!(got, "true:yes false:timeout false:timeout");
+
+        exec(&rt.lua.lock().unwrap(), &format!(r#"rfo.callback("{id}", "t:ask", "q", function(ok, v) left = v end)"#)).unwrap();
+        rt.on_player_leave(&id, "Ali");
+        let left: String = rt.lua.lock().unwrap().load("return left").eval().unwrap();
+        assert_eq!(left, "left");
+    }
+
+    #[test]
+    fn events_between_resources_are_ordered_guarded_and_cancellable() {
+        let (rt, _, _) = runtime();
+        let out: String = rt
+            .lua
+            .lock()
+            .unwrap()
+            .load(
+                r#"
+                local seen = {}
+                rfo.on("t:ev", function(a) seen[#seen + 1] = "1" .. a end)
+                local second = rfo.on("t:ev", function() error("broken") end)
+                rfo.on("t:ev", function(a) seen[#seen + 1] = "3" .. a rfo.cancel_event() end)
+                local went = rfo.emit("t:ev", "x")
+                rfo.off(second)
+                AddEventHandler("t:ev", function() seen[#seen + 1] = "4" end)
+                TriggerEvent("t:ev", "y")
+                return table.concat(seen, " ") .. " " .. tostring(went) .. " " .. tostring(rfo.emit("t:none"))
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(out, "1x 3x 1y 3y 4 false true");
     }
 
     #[test]
@@ -1108,7 +1222,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        for script in ["00_ui_kit/client/kit", "01_live/client/live", "char_select/client/arrival", "char_select/client/zone", "char_select/client/select", "char_select/client/design", "char_select/client/loadout", "key_binds/client/keys", "player_radar/client/radar", "voice_chat/client/voice", "phone/client/look", "phone/client/phone", "phone/client/spot", "pause_menu/client/pause", "smsm_admin/client/menu", "launcher_messages/client/messages"] {
+        for script in ["00_net/client/net", "00_ui_kit/client/kit", "01_live/client/live", "char_select/client/arrival", "char_select/client/zone", "char_select/client/select", "char_select/client/design", "char_select/client/loadout", "key_binds/client/keys", "player_radar/client/radar", "voice_chat/client/voice", "phone/client/look", "phone/client/phone", "phone/client/spot", "pause_menu/client/pause", "smsm_admin/client/menu", "launcher_messages/client/messages"] {
             let path = format!("{}/../resources/{script}.lua", env!("CARGO_MANIFEST_DIR"));
             exec(&lua, &fs::read_to_string(path).unwrap()).unwrap();
         }
@@ -1932,7 +2046,7 @@ mod tests {
         let (rt, _, _) = runtime();
         let loaded = rt.script_names();
         let server = loaded.iter().filter(|l| l.contains("[server:")).count();
-        assert_eq!(server, 12, "{loaded:?}");
+        assert_eq!(server, 13, "{loaded:?}");
     }
 
     /// Two players side by side; returns what `b` got from one shot of `a`.

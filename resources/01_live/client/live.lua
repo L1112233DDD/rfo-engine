@@ -7,6 +7,12 @@ assert(rfo.side == "client", "01_live/client/live.lua must run on client")
 
 local T = rfo_ui
 local facts, hooks, asked = {}, {}, false
+
+-- How closely the others' characters are held to where their players really are. 2: pushed, and moved when that is not
+-- enough. 1: pushed only. 0: as before 0.3.1, a jump after falling 2.8 m behind. A bridge older than 0.3.1 has no such switch.
+if rfo.set_follow then
+    rfo.set_follow(2)
+end
 -- No frame runs under the game's own menu or map, and of the messages that come meanwhile only the last ones are kept.
 local HOLE_MS = 3000
 local last_ms = nil
@@ -57,7 +63,10 @@ local function set(line)
     facts[id] = facts[id] or {}
     facts[id][key] = value
     for _, f in ipairs(hooks) do
-        f(id, key, value)
+        local ok, err = pcall(f, id, key, value)
+        if not ok then
+            rfo.log("[live] a listener failed: " .. tostring(err))
+        end
     end
 end
 

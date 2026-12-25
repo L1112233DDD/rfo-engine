@@ -44,6 +44,10 @@ pub struct Peer {
     pub ped_snaps: u32,
     pub veh_snaps: u32,
     pub tasks: u32,
+    /// Frames a replica on foot was left to its legs, pushed, and moved.
+    pub follow: [u32; 3],
+    /// How much of a push the body really moved: 1.0 is all of it.
+    pub push_gain: Stat,
     spawns: BTreeMap<&'static str, u32>,
 }
 
@@ -174,7 +178,7 @@ impl Diag {
                 continue;
             }
             out.push(format!(
-                "diag peer={:.8} rx={} udp={} tcp={} gap_max={} age_ms={} extrap={extrap}% off_ms={} rtt_ms={} tx={} ped_err_m={}(n={}) veh_err_m={}(n={}) snaps=ped:{},veh:{} tasks={} spawns={}",
+                "diag peer={:.8} rx={} udp={} tcp={} gap_max={} age_ms={} extrap={extrap}% off_ms={} rtt_ms={} tx={} ped_err_m={}(n={}) veh_err_m={}(n={}) snaps=ped:{},veh:{} tasks={} spawns={} follow=legs:{},push:{},glide:{} gain={}",
                 id.simple().to_string(),
                 p.rx_udp + p.rx_tcp,
                 p.rx_udp,
@@ -192,6 +196,10 @@ impl Diag {
                 p.veh_snaps,
                 p.tasks,
                 if spawns.is_empty() { "-".to_string() } else { spawns.join(",") },
+                p.follow[0],
+                p.follow[1],
+                p.follow[2],
+                p.push_gain.show(2),
             ));
             *p = Peer { last_rx_ms: p.last_rx_ms, ..Peer::default() };
         }
@@ -232,15 +240,17 @@ mod tests {
         d.peer(id).ped_err_m.add(0.25);
         d.peer(id).ped_err_m.add(0.75);
         d.peer(id).spawn("ped:new");
+        d.peer(id).follow = [5, 3, 1];
+        d.peer(id).push_gain.add(0.5);
         d.frame(1.0);
         let lines = d.report(6_000, &[id], &link);
         assert_eq!(lines[0], "diag frame fps=0.2 bridge_ms=1.00/1.00");
         assert_eq!(
             lines[1],
-            "diag peer=12345678 rx=3 udp=3 tcp=0 gap_max=60 age_ms=-/- extrap=0% off_ms=-12 rtt_ms=34 tx=udp ped_err_m=0.50/0.75(n=2) veh_err_m=-/-(n=0) snaps=ped:0,veh:0 tasks=0 spawns=ped:new:1"
+            "diag peer=12345678 rx=3 udp=3 tcp=0 gap_max=60 age_ms=-/- extrap=0% off_ms=-12 rtt_ms=34 tx=udp ped_err_m=0.50/0.75(n=2) veh_err_m=-/-(n=0) snaps=ped:0,veh:0 tasks=0 spawns=ped:new:1 follow=legs:5,push:3,glide:1 gain=0.50/0.50"
         );
         let next = d.report(11_000, &[], &link);
-        assert!(next[1].contains("rx=0 ") && next[1].ends_with("spawns=-"), "{}", next[1]);
+        assert!(next[1].contains("rx=0 ") && next[1].ends_with("spawns=- follow=legs:0,push:0,glide:0 gain=-/-"), "{}", next[1]);
         assert_eq!(d.report(16_000, &[], &link).len(), 1);
     }
 }

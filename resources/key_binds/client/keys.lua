@@ -14,6 +14,7 @@ local VK = {
 local P = { open = false, sel = 1, waiting = nil, prev = {}, seen = {}, asked = false }
 
 rfo.on_net("keys:saved", function(payload)
+    P.got = true
     for id, vk in (payload or ""):gmatch("([%w_]+)=(%d+);") do
         T.set_key(id, tonumber(vk))
     end
@@ -154,7 +155,7 @@ end
 rfo.on_tick(function()
     if not P.asked and rfo.is_connected() then
         P.asked = true
-        rfo.emit_server("keys:get", "")
+        (rfo.ask_until or rfo.emit_server)("keys:get", "", function() return P.got end)
     end
     if not P.open then
         return

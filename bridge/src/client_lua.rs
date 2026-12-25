@@ -539,6 +539,14 @@ fn register_client_api(lua: &Lua) -> mlua::Result<()> {
         "is_connected",
         lua.create_function(|_, ()| Ok(crate::is_net_connected()))?,
     )?;
+    // 0, 1 or 2: how closely the others' characters are held to where their players are.
+    rfo.set(
+        "set_follow",
+        lua.create_function(|_, level: u32| {
+            crate::set_follow_level(level);
+            Ok(())
+        })?,
+    )?;
     rfo.set(
         "get_ping",
         lua.create_function(|_, ()| Ok(crate::current_ping_ms()))?,

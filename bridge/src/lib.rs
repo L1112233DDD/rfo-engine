@@ -30,7 +30,7 @@ use logic::{
     catch_up_blend, catch_up_rate, goto_lead_m, goto_reissue_m, heading_from_game, heading_gap_deg,
     heading_to_game, hold_if_stale, CameraView, Fence, npc_lease_over, travel_dir, SpawnDesk, SpawnKey, Spawned, PUSH_M, may_remove_car, revive_cleanup, server_addr_candidates,
     vehicle_drive_velocity, vehicle_snap_m, AdaptiveDelay, Cadence, ClockSync, EntityStore, HeldCars, HitAccumulator,
-    InterpBuffer, LocalCar, ReadyGate, ReplicaPed, WeaponSync, UNARMED, ShotLatch, SnapshotAssembler,
+    FollowStep, InterpBuffer, LocalCar, ReadyGate, ReplicaPed, WeaponSync, UNARMED, ShotLatch, SnapshotAssembler,
     SnapshotSample, TaskGoal, TaskThrottle, UdpLink, VelocityEstimator, wants_real_model,
 };
 use logic::{SpawnJob, SpawnQueue};
@@ -96,6 +96,15 @@ mod natives {
     pub const SET_EVERYONE_IGNORE_PLAYER: u64 = 0x76da_47ad_cb9c_f589; // rva 0x3E90490
     pub const IS_PED_IN_COMBAT: u64 = 0x9959_d871_b7a6_0e03; // rva 0x3CD46A0 (ped, target)
     pub const GET_PED_RELATIONSHIP_GROUP_HASH: u64 = 0x9d26_a0fb_8242_2fb7; // rva 0x4BCD6A0 (ped)
+    // [rfo-dump/natives.json | build 1794606036 | corroborated there, not verified live]
+    pub const SET_PED_RELATIONSHIP_GROUP_HASH: u64 = 0x7d62_226d_37f5_8b53; // (ped, group)
+    pub const GET_RELATIONSHIP_BETWEEN_PEDS: u64 = 0xf150_8ede_145a_52c5; // (ped, ped) -> int
+    // [id in rfo-dump/natives.json, names from the openrage list | build 1794606036 | call shapes as the scripts
+    // pass them | not verified live]
+    pub const IS_FRIENDLY_WITH_PED: u64 = 0x3fc6_097e_2684_3d85; // (ped, ped, 1, 1) -> bool, 0x4D27C0B1.cs:11748
+    pub const SET_ALLOW_LOCKON_TO_PED_IF_FRIENDLY: u64 = 0xea1a_d9f2_6993_8b4e; // (ped, 1), 0x36E7F7BD.cs:41500
+    pub const SET_PLAYER_TARGETABILITY_OF_ENTITY: u64 = 0xe62d_59d7_2e80_e65e; // (ent, 2) gives it back, airportheistrecruit.cs:7587
+    pub const SET_ENTITY_PROOFS: u64 = 0x9076_f447_0511_f663; // (ent, 0, 0) clears, 194 uses
     pub const SET_PED_INTO_VEHICLE: u64 = 0x61e3_f9c2_08a4_f29d;
     pub const RESURRECT_PED: u64 = 0x7463_9fca_8e43_717c;
     pub const IS_PED_DEAD_OR_DYING: u64 = 0x7736_afc7_cce8_2124;
@@ -432,6 +441,9 @@ static PVP_PEERS: Mutex<Option<HashSet<Uuid>>> = Mutex::new(None);
 static CHAR_SELECT_FREEZE: AtomicBool = AtomicBool::new(false);
 static HELD_SAVE_TOKEN: AtomicU32 = AtomicU32::new(0);
 static CURRENT_PING_MS: AtomicU32 = AtomicU32::new(0);
+/// How replicas on foot are kept in place: 0 as before 0.3.1, 1 pushed from close up, 2 moved as well.
+/// The server's scripts set it, so it can be turned down without a new bridge.
+static FOLLOW_LEVEL: AtomicU32 = AtomicU32::new(2);
 static CUSTOM_SCENARIO_HASH: AtomicU32 = AtomicU32::new(0);
 /// The local ped was revived: refresh the slow telemetry tier now.
 static RESAMPLE_SLOW: AtomicBool = AtomicBool::new(false);
@@ -561,6 +573,12 @@ pub(crate) fn is_net_connected() -> bool {
 
 pub(crate) fn current_ping_ms() -> u32 {
     CURRENT_PING_MS.load(Ordering::Relaxed)
+}
+
+pub(crate) fn set_follow_level(level: u32) {
+    if FOLLOW_LEVEL.swap(level.min(2), Ordering::Relaxed) != level.min(2) {
+        log_line(&format!("replicas on foot: follow level {}", level.min(2)));
+    }
 }
 
 pub(crate) fn is_pvp_enabled() -> bool {
@@ -3431,6 +3449,56 @@ pub(crate) mod vicehook {
         }
     }
 
+    /// Makes a replica the player's foe for PvP, the way the game's scripts make one, and gives it its own group back after.
+    /// [0x3E97A4CD.cs:350 `PED.SET_PED_RELATIONSHIP_GROUP_HASH(ped, Hash("rel_player_enemy"))`, one of over 190 in the scripts |
+    /// build 1794606036 | not verified live]
+    unsafe fn set_side(api: &Api, name: &str, ped: [u64; 2], me: [u64; 2], pvp: bool, home: &mut Option<([u64; 2], u32)>) {
+        const FOE: u32 = joaat(b"rel_player_enemy");
+        if !has_native(api, natives::SET_PED_RELATIONSHIP_GROUP_HASH, "SET_PED_RELATIONSHIP_GROUP_HASH") {
+            return;
+        }
+        let group = |api: &Api| read_i32(api, natives::GET_PED_RELATIONSHIP_GROUP_HASH, &ped).map(|g| g as u32);
+        let between = |api: &Api| {
+            let known = (me[0] != 0 || me[1] != 0)
+                && has_native(api, natives::GET_RELATIONSHIP_BETWEEN_PEDS, "GET_RELATIONSHIP_BETWEEN_PEDS");
+            known.then(|| read_i32(api, natives::GET_RELATIONSHIP_BETWEEN_PEDS, &[me[0], me[1], ped[0], ped[1]])).flatten()
+        };
+        let now = group(api);
+        if home.map_or(true, |(body, _)| body != ped) {
+            *home = now.filter(|g| *g != FOE).map(|g| (ped, g));
+        }
+        let Some(to) = crate::logic::side_for(pvp, FOE, home.map(|(_, g)| g), now) else { return };
+        let before = between(api);
+        (api.native_init)(natives::SET_PED_RELATIONSHIP_GROUP_HASH);
+        push_all(api, &[ped[0], ped[1], u64::from(to)]);
+        (api.native_call)();
+        // The other gates the scripts open on a ped the player is to fight: each a call they make, none known to be the one.
+        if pvp {
+            for (native, what, args) in [
+                (natives::SET_ALLOW_LOCKON_TO_PED_IF_FRIENDLY, "SET_ALLOW_LOCKON_TO_PED_IF_FRIENDLY", [1u64, 0]),
+                (natives::SET_PLAYER_TARGETABILITY_OF_ENTITY, "_SET_PLAYER_TARGETABILITY_OF_ENTITY", [2, 0]),
+                (natives::SET_ENTITY_PROOFS, "SET_ENTITY_PROOFS", [0, 0]),
+            ] {
+                if has_native(api, native, what) {
+                    (api.native_init)(native);
+                    let n = if native == natives::SET_ENTITY_PROOFS { 2 } else { 1 };
+                    push_all(api, &[ped[0], ped[1]]);
+                    push_all(api, &args[..n]);
+                    (api.native_call)();
+                }
+            }
+        }
+        let friendly = (me[0] != 0 || me[1] != 0)
+            .then(|| read_i32(api, natives::IS_FRIENDLY_WITH_PED, &[ped[0], ped[1], me[0], me[1], 1, 1]))
+            .flatten();
+        crate::log_line(&format!(
+            "[pvp] {name}: group {:08x?} -> {to:08x} (now {:08x?}), to the player {before:?} -> {:?}, friendly {friendly:?}",
+            now,
+            group(api),
+            between(api),
+        ));
+    }
+
     /// Damage flags only; safe on a ped whose health is not there yet.
     unsafe fn apply_avatar_pvp_flags(api: &Api, ped: [u64; 2], pvp: bool) {
         if (api.native_exists)(natives::SET_ENTITY_INVINCIBLE) {
@@ -3487,6 +3555,19 @@ pub(crate) mod vicehook {
     unsafe fn hide_and_park_ped(api: &Api, ped: [u64; 2]) {
         if ped_exists(api, ped) {
             put_entity(api, ped, Vec3 { x: 0.0, y: 0.0, z: -500.0 });
+        }
+    }
+
+    /// Moves a ped that keeps doing what it does: the flags the game's own scripts pass for the player's ped.
+    /// [0x774BF99E.cs:9039 `SET_ENTITY_COORDS_NO_OFFSET(playerPed_4, vec1_2, 1, 1, 1, -1.0f)` | build 1794606036 |
+    /// not verified live; that the first flag keeps the tasks is assumed from the older game]
+    unsafe fn slide_ped(api: &Api, ped: [u64; 2], to: Vec3) {
+        if (api.native_exists)(natives::SET_ENTITY_COORDS_NO_OFFSET) && to.x.is_finite() && to.y.is_finite() && to.z.is_finite() {
+            (api.native_init)(natives::SET_ENTITY_COORDS_NO_OFFSET);
+            // [0x6C653E50.cs:67713-67718 | build 1794606036 | the scripts' own shift of a walking ped: these flags, then
+            // the speed again in the same frame | not verified live]
+            push_all(api, &[ped[0], ped[1], xy_bits(to.x, to.y), f_bits(to.z), 0, 1, 1, f_bits(-1.0)]);
+            (api.native_call)();
         }
     }
 
@@ -5005,6 +5086,12 @@ pub(crate) mod vicehook {
 
                 if ped_exists(api, entry.ped) {
                     let pvp = pvp_on && pvp_peers.as_ref().map_or(true, |p| p.contains(&peer.id));
+                    // Whom the player can aim at and hit is the game's own question of friend and foe: a body of the
+                    // story's heroes is an ally, and the game lets nobody fire at one.
+                    if entry.on.foe != Some((entry.ped, pvp)) {
+                        entry.on.foe = Some((entry.ped, pvp));
+                        set_side(api, &peer.name, entry.ped, local_ped, pvp, &mut entry.on.home_group);
+                    }
                     // Apply PvP damageable state & detect real hits dealt by local player!
                     let hp_ready = entry.on.health.is_ready(entry.ped)
                         || entry.on.health.observe(entry.ped, health_probe(api, entry.ped));
@@ -5210,17 +5297,42 @@ pub(crate) mod vicehook {
                                 }
 
                                 // Warp only when far off, or stuck behind something for a while.
+                                let level = crate::FOLLOW_LEVEL.load(Ordering::Relaxed);
+                                let z_err = peer.pos.z - av_pos.z;
+                                let lift = if z_err > 0.40 { (z_err * 3.5).min(5.0) } else { -0.35 };
+                                if let Some(gain) = entry.on.follow.push_gain(now, (av_pos.x, av_pos.y)) {
+                                    crate::diag_peer(peer.id, |d| d.push_gain.add(gain));
+                                }
                                 if entry.on.warp.should_warp(now, d_xy, dz) {
                                     crate::diag_peer(peer.id, |d| d.ped_snaps += 1);
                                     teleport_ped(api, entry.ped, peer.pos.x, peer.pos.y, peer.pos.z);
                                     place_on_ground(api, entry.ped);
-                                } else if d_xy > PUSH_M && !peer_jumping && !peer_climbing && !entry.on.dodge.runs() {
-                                    // Too far for the legs alone: push as well.
-                                    let vx = peer.ext.vel.x * 0.85 + dx * 4.4;
-                                    let vy = peer.ext.vel.y * 0.85 + dy * 4.4;
-                                    let z_err = peer.pos.z - av_pos.z;
-                                    let vz = if z_err > 0.40 { (z_err * 3.5).min(5.0) } else { -0.35 };
-                                    set_entity_velocity(api, entry.ped, vx, vy, vz);
+                                    entry.on.follow.reset();
+                                } else if peer_jumping || peer_climbing || entry.on.dodge.runs() {
+                                    // In the air and on the ground the move itself carries the body.
+                                    entry.on.follow.reset();
+                                } else if level == 0 {
+                                    if d_xy > PUSH_M {
+                                        let (vx, vy) = (peer.ext.vel.x * 0.85 + dx * 4.4, peer.ext.vel.y * 0.85 + dy * 4.4);
+                                        set_entity_velocity(api, entry.ped, vx, vy, lift);
+                                    }
+                                } else {
+                                    // The owner's place in every frame, whatever the walk or the fight makes of it.
+                                    let vel = (peer.ext.vel.x, peer.ext.vel.y);
+                                    match entry.on.follow.step(now, (dx, dy), vel, level as u8) {
+                                        FollowStep::Legs => crate::diag_peer(peer.id, |d| d.follow[0] += 1),
+                                        FollowStep::Push { vx, vy } => {
+                                            crate::diag_peer(peer.id, |d| d.follow[1] += 1);
+                                            set_entity_velocity(api, entry.ped, vx, vy, lift);
+                                            entry.on.follow.pushed(now, (av_pos.x, av_pos.y), (vx, vy));
+                                        }
+                                        FollowStep::Glide { dx, dy, part } => {
+                                            crate::diag_peer(peer.id, |d| d.follow[2] += 1);
+                                            let to = Vec3 { x: av_pos.x + dx, y: av_pos.y + dy, z: av_pos.z + z_err * part };
+                                            slide_ped(api, entry.ped, to);
+                                            set_entity_velocity(api, entry.ped, vel.0, vel.1, lift);
+                                        }
+                                    }
                                 }
 
                                 // Clear melee combat immediately when friend stops punching

@@ -1,0 +1,4 @@
+name = "00_net"
+description = "Callbacks with an answer or a timeout, events between resources that can be cancelled, and the FiveM names for both"
+server_scripts = ["server/net.lua"]
+client_scripts = ["client/net.lua"]

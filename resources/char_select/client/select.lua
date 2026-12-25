@@ -118,6 +118,7 @@ local function index_of(hash)
 end
 
 rfo.on_net("char:saved_model", function(payload)
+    ui_state.got_saved = true
     local h = string.match(payload or "", "^([^|]*)") or ""
     -- Without a saved one, the one the game started with (Jason or Lucia).
     ui_state.sel = index_of(h ~= "" and h or worn_model()) or ui_state.sel
@@ -360,7 +361,7 @@ rfo.on_tick(function()
 
     if not ui_state.queried and rfo.is_connected() then
         ui_state.queried = true
-        rfo.emit_server("char:query_saved", "")
+        (rfo.ask_until or rfo.emit_server)("char:query_saved", "", function() return ui_state.got_saved end)
     end
 
     -- The arrival screen opens by itself once the player is in the world; the character page follows it.

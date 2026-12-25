@@ -401,7 +401,7 @@ rfo.on_tick(function()
     end
     if not L.asked then
         L.asked = true
-        rfo.emit_server("pvp:get_loadouts", "")
+        (rfo.ask_until or rfo.emit_server)("pvp:get_loadouts", "", function() return L.sets ~= nil end)
     end
     if not st.valid or not L.sets then
         return

@@ -43,6 +43,8 @@ const MAX_CONNECTIONS: usize = MAX_PLAYERS * 2;
 const MAX_WAITING_PER_ADDRESS: usize = MAX_PLAYERS / 2;
 const MAX_FRAME_BYTES: usize = 1024 * 512;
 const MAX_CARS_AT_ONCE: usize = 64;
+/// The text of a script's event, client to server. A longer one is refused whole: half a text is worse than none.
+const MAX_LUA_EVENT_BYTES: usize = 32 * 1024;
 const MAX_HELLO_BYTES: usize = 8 * 1024;
 const PAYLOAD_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1611,7 +1613,11 @@ async fn handle_msg(
         ClientMsg::LuaEvent { event, payload, .. } => {
             let now = now_ms();
             let clean_ev: String = event.chars().take(128).collect();
-            let clean_pl: String = payload.chars().take(4096).collect();
+            if payload.len() > MAX_LUA_EVENT_BYTES && clean_ev != cars::EVENT {
+                warn!("{name} ({id}): event '{clean_ev}' refused, {} bytes is over {MAX_LUA_EVENT_BYTES}", payload.len());
+                return Ok(());
+            }
+            let clean_pl: String = payload.clone();
             // Client-triggered grace: once per connection per event, otherwise it disables the clamp.
             let grace_bit: u8 = match clean_ev.as_str() {
                 "char:query_saved" => 1,
@@ -1642,6 +1648,7 @@ async fn handle_msg(
                         // On its own: without the database the answer takes seconds, and meanwhile nothing else,
                         // neither a hit nor a respawn, would reach this game.
                         let (admin, name) = (admin.clone(), name.to_string());
+                        let clean_pl: String = clean_pl.chars().take(4096).collect();
                         tokio::spawn(async move {
                             if let Some(why) = admin.hub.send_from_game(&name, &clean_pl, &admin).await {
                                 admin.send_event(id, "phone:refused", why.into());
