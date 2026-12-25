@@ -34,7 +34,14 @@ pub fn lan_ip() -> Option<IpAddr> {
 }
 
 impl Host {
-    pub fn start(exe: &Path, port: u16, name: &str, owner: &str, log: impl Fn(String) + Clone + Send + 'static) -> Result<Self> {
+    pub fn start(
+        exe: &Path,
+        port: u16,
+        name: &str,
+        owner: &str,
+        realm: &str,
+        log: impl Fn(String) + Clone + Send + 'static,
+    ) -> Result<Self> {
         // A launcher started from some shells ignores Ctrl+C and would pass that on; see `stop`.
         unsafe {
             let _ = SetConsoleCtrlHandler(None, false);
@@ -47,7 +54,12 @@ impl Host {
             .stderr(Stdio::piped())
             .creation_flags(CREATE_NO_WINDOW.0);
         // The control panel stays on this computer unless the player set it up otherwise.
-        for (key, value) in [("RFO_SERVER_NAME", name), ("RFO_ADMIN_CLAIM", owner), ("RFO_WEB_BIND", "127.0.0.1:30121")] {
+        for (key, value) in [
+            ("RFO_SERVER_NAME", name),
+            ("RFO_ADMIN_CLAIM", owner),
+            ("RFO_REALM", realm),
+            ("RFO_WEB_BIND", "127.0.0.1:30121"),
+        ] {
             if std::env::var_os(key).is_none() {
                 cmd.env(key, value);
             }

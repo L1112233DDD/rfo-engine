@@ -13,6 +13,7 @@ uuid.workspace = true
 rfo-shared = { path = "../shared" }
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
 ed25519-dalek = "2.1"
+ring = "0.17"
 sha2 = "0.10"
 semver = "1"
 getrandom = "0.2"

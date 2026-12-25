@@ -12,6 +12,7 @@
 /config/rfo.toml
 /config/launcher.json
 rfo.toml
+rfo-game.toml
 *.sql
 /config/world_coordinates.json
 /server/src/patch.txt

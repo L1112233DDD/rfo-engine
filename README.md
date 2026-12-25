@@ -43,6 +43,16 @@ Outputs:
 
 What launchers show about the server comes from `GET /info.json` on the game port. Set it with `RFO_SERVER_NAME`, `RFO_SERVER_DESC`, `RFO_SERVER_TAGS` (comma separated) and `RFO_SERVER_DISCORD` (an invite link).
 
+The loading screen shows the name, the description and, when set:
+
+| Variable | What it is |
+|---|---|
+| `RFO_SERVER_TITLE` | one line under the logo, up to 60 characters |
+| `RFO_SERVER_TIPS` | up to 6 tips with `\|` between them, up to 140 characters each, shown one after another |
+| `RFO_SERVER_COLORS` | up to 3 colours as `#RRGGBB` with commas between them: the sky, the horizon, the sun. Leave one empty to keep the usual one |
+
+Without a database (`RFO_DB_URL`) the server forgets accounts, messages and saved looks when it stops. With a fixed text of your own in `RFO_REALM` (up to 64 characters), a name and its password still open the same account after a restart. The launcher sets one for the server it hosts.
+
 ## Run online (client)
 1. Run launcher:
    ```powershell
@@ -58,6 +68,20 @@ What launchers show about the server comes from `GET /info.json` on the game por
 
 ## Important note (the one named hole)
 `bridge/src/lib.rs` has a named offset block. GTA VI Scarlett build memory offsets (local player position/heading/health) are not hard-coded because they change per build. Fill them with a Cheat Engine pointer scan (module-relative) for `game_scarlett_master.exe` v1.0.2.1, then rebuild the bridge. Until then the network/session layer works, but player world position reads return the safe default.
+
+## Tests
+```powershell
+cargo test --workspace
+```
+
+Every menu also runs without the game: the scenes in `bridge/gallery/*.lua` play the real scripts of `resources/` frame by frame and
+fail when a script raises an error, draws nonsense or takes too long.
+
+| Variable | For `cargo test -p rfo-bridge gallery` |
+|---|---|
+| `RFO_SCENES` | runs only the scenes with this in their name |
+| `RFO_GALLERY` | a folder for what the scenes drew, one JSON file each |
+| `RFO_OLD=1` | plays them as on a bridge from before 0.3.0, without shapes and movements |
 
 ## Dev quick run
 ```powershell

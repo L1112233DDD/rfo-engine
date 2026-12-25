@@ -1,4 +1,4 @@
 name = "char_select"
-description = "Pre-Spawn Character Selection, MariaDB Saved Avatar Model & Quick Workout/Scenario Emotes"
-server_scripts = ["server/main.lua"]
-client_scripts = ["client/select.lua"]
+description = "Arrival Screen (Mode + Place From Above), Character Selection, Character Design, PvP Loadouts, MariaDB Saved Look & Quick Workout/Scenario Emotes"
+server_scripts = ["server/main.lua", "server/loadout.lua"]
+client_scripts = ["client/arrival.lua", "client/zone.lua", "client/select.lua", "client/design.lua", "client/loadout.lua"]

@@ -392,7 +392,14 @@ mod tests {
         fs::write(mods.join("Other.asi"), b"other").unwrap();
         fs::write(s.settings.join(SETTINGS), br#"{"theme":"ember","paths":{"dataDir":"S:\\saves","modsDir":""},"launch":{"disableNativeMods":true,"vsync":1}}"#).unwrap();
         let before = (all_files(&s.root), all_files(&s.settings));
-        let cfg = RfoConfig { server_addr: "play.example.com:30120".into(), game_root: "G:\\Game".into(), ..RfoConfig::default() };
+        let servers = vec![rfo_shared::ServerEntry { name: "سيرفر".into(), addr: "play.example.com:30120".into() }];
+        let cfg = RfoConfig {
+            server_addr: "play.example.com:30120".into(),
+            game_root: "G:\\Game".into(),
+            servers: servers.clone(),
+            sync_clothing: false,
+            ..RfoConfig::default()
+        };
         s.install(&cfg).unwrap();
         assert_eq!((all_files(&s.root), all_files(&s.settings)), before);
 
@@ -401,7 +408,9 @@ mod tests {
         names.sort();
         assert_eq!(names, ["ViceHook.dll", "rfo.toml", "rfo_bridge.asi"]);
         assert_eq!(fs::read(ours.join(BRIDGE_ASI)).unwrap(), b"new bridge");
-        assert_eq!(config::load(&ours.join("rfo.toml")).unwrap().server_addr, "play.example.com:30120");
+        let written = config::load(&ours.join("rfo.toml")).unwrap();
+        assert_eq!((written.server_addr.as_str(), written.sync_clothing), ("play.example.com:30120", false));
+        assert_eq!(written.servers, servers);
         let v = s.settings();
         assert_eq!((v["theme"].as_str(), v["launch"]["vsync"].as_i64()), (Some("ember"), Some(1)));
         assert_eq!(v["launch"]["disableNativeMods"], false);

@@ -1,0 +1,4 @@
+name = "01_live"
+description = "What everyone may know about everyone (mode, area, character, who is down), the same in every player's menus the moment it changes"
+server_scripts = ["server/main.lua"]
+client_scripts = ["client/live.lua"]

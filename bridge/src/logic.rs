@@ -1,5 +1,6 @@
 //! Pure client-side rules: no game calls, no sockets, unit-testable.
 
+use rfo_shared::cars::Report;
 use rfo_shared::{EntityState, NetPlayer, PeerExtState, Snapshot, Vec3, WorldEnvState, INTERP_DELAY_MS};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -129,6 +130,18 @@ pub fn heading_to_game(deg: f32) -> f32 {
     if deg.is_finite() { heading_gap_deg(0.0, deg).to_radians() } else { 0.0 }
 }
 
+/// Which way a dodge goes, as (east, north) of length one: along the movement in m/s, or ahead for who stands.
+/// `heading` as the game has it, in radians.
+pub fn dodge_way(vel: (f32, f32), heading: f32) -> (f32, f32) {
+    const STANDS: f32 = 0.4;
+    let speed = vel.0.hypot(vel.1);
+    if speed.is_finite() && speed > STANDS {
+        (vel.0 / speed, vel.1 / speed)
+    } else {
+        (-heading.sin(), heading.cos())
+    }
+}
+
 /// Shortest signed turn from `a` to `b`, in degrees.
 pub fn heading_gap_deg(a: f32, b: f32) -> f32 {
     (b - a + 180.0).rem_euclid(360.0) - 180.0
@@ -169,7 +182,8 @@ pub fn npc_lease_over(now: u64, last_active_ms: u64) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum SpawnKey {
     PeerPed(Uuid),
-    PeerVehicle(Uuid),
+    /// By the number all players know it by.
+    Vehicle(u64),
     Npc(u64),
 }
 
@@ -187,6 +201,15 @@ pub struct Spawned {
 pub struct SpawnDesk {
     in_flight: HashMap<SpawnKey, u64>,
     ready: HashMap<SpawnKey, (Spawned, u64)>,
+}
+
+/// How often the right model is asked for again while another one stands in for it.
+const REAL_MODEL_MS: u64 = 10_000;
+
+/// Whether a player shown as somebody else is due for another try with the right model. Only the low halves are
+/// compared: some hashes arrive as 32 bit.
+pub fn wants_real_model(real: u64, desired: u64, last_try_ms: u64, now: u64) -> bool {
+    real as u32 != desired as u32 && now.saturating_sub(last_try_ms) >= REAL_MODEL_MS
 }
 
 const SPAWN_LOST_MS: u64 = 30_000;
@@ -221,6 +244,16 @@ impl SpawnDesk {
         self.ready.values().any(|(s, _)| s.ent == ent)
     }
 
+    /// Another player's body that is about to be theirs.
+    pub fn holds_player(&self, ent: [u64; 2]) -> bool {
+        self.ready.iter().any(|(k, (s, _))| matches!(k, SpawnKey::PeerPed(_)) && s.ent == ent)
+    }
+
+    /// Nobody works on this one any more.
+    pub fn cancel(&mut self, key: SpawnKey) {
+        self.in_flight.remove(&key);
+    }
+
     /// What was spawned for a peer or NPC that is gone by now.
     pub fn unclaimed(&mut self, now: u64) -> Vec<(SpawnKey, Spawned)> {
         let old: Vec<SpawnKey> = self
@@ -230,6 +263,106 @@ impl SpawnDesk {
             .map(|(k, _)| *k)
             .collect();
         old.into_iter().filter_map(|k| self.take(k).map(|s| (k, s))).collect()
+    }
+}
+
+/// One entity for the second script fiber.
+pub struct SpawnJob {
+    pub key: SpawnKey,
+    pub model: u64,
+    /// Tried when `model` cannot be spawned; 0 for none.
+    pub fallback: u64,
+    pub pos: Vec3,
+    pub heading_deg: f32,
+    /// Behind everything that moves with a player.
+    pub can_wait: bool,
+    /// For a vehicle nobody sits in: where it goes, and what stands there.
+    pub spot: Option<(Report, Vec<[u64; 2]>)>,
+}
+
+/// A vehicle's model gets this long, and that of a driven one twice as long. [ViceHook.dll 0x180087df4, for its own
+/// spawns]
+const MODEL_FRAMES: usize = 300;
+
+/// What the second script fiber has to spawn. A vehicle stays in here until its model is loaded: meanwhile somebody may
+/// drive off with it, or another one be wanted more.
+#[derive(Default)]
+pub struct SpawnQueue {
+    /// Each with the frames its model has taken so far.
+    jobs: VecDeque<(SpawnJob, usize)>,
+    rest_until: u64,
+}
+
+impl SpawnQueue {
+    pub const fn new() -> Self {
+        Self { jobs: VecDeque::new(), rest_until: 0 }
+    }
+
+    /// Asked for again, one that can wait keeps its turn.
+    pub fn add(&mut self, job: SpawnJob) {
+        let before = self.jobs.iter().position(|(j, _)| j.key == job.key);
+        match before {
+            Some(i) if job.can_wait => self.jobs[i].0 = job,
+            _ => {
+                before.and_then(|i| self.jobs.remove(i));
+                if job.can_wait { self.jobs.push_back((job, 0)) } else { self.jobs.push_front((job, 0)) }
+            }
+        }
+    }
+
+    /// Somebody drives this vehicle, and has it here by now. One that was to stand somewhere cannot wait any more.
+    pub fn hurry(&mut self, key: SpawnKey, pos: Vec3, heading_deg: f32) {
+        let Some(i) = self.jobs.iter().position(|(j, _)| j.key == key) else { return };
+        let job = &mut self.jobs[i].0;
+        (job.pos, job.heading_deg, job.spot) = (pos, heading_deg, None);
+        if std::mem::take(&mut job.can_wait) {
+            if let Some(first) = self.jobs.remove(i) {
+                self.jobs.push_front(first);
+            }
+        }
+    }
+
+    /// The one to spawn in this frame, and whether its model is there. `has_model` also asks for the model: all that
+    /// cannot wait load theirs at the same time, and hold up the others for no longer than `MODEL_FRAMES`.
+    pub fn next(&mut self, now: u64, has_model: impl Fn(u64) -> bool) -> Option<(SpawnJob, bool)> {
+        let hurried = self.jobs.iter().any(|(j, waited)| !j.can_wait && *waited < MODEL_FRAMES);
+        let all = !hurried && now >= self.rest_until;
+        let mut next = None;
+        for (i, (job, waited)) in self.jobs.iter_mut().enumerate().filter(|(_, (j, _))| all || !j.can_wait) {
+            if matches!(job.key, SpawnKey::Vehicle(_)) {
+                let here = has_model(job.model);
+                if here || *waited >= if job.can_wait { MODEL_FRAMES } else { 2 * MODEL_FRAMES } {
+                    next = Some((i, here));
+                    break;
+                }
+                *waited += 1;
+            } else if next.is_none() {
+                // ViceHook loads this one's model while it spawns it, and the vehicles' go on loading meanwhile.
+                next = Some((i, true));
+            }
+            if job.can_wait {
+                break;
+            }
+        }
+        let (i, here) = next?;
+        self.jobs.remove(i).map(|(job, _)| (job, here))
+    }
+
+    /// Nothing that can wait before `until`.
+    pub fn rest(&mut self, until: u64) {
+        self.rest_until = until;
+    }
+
+    /// The vehicles that are not `wanted` any more, which come out of the queue.
+    pub fn give_up(&mut self, wanted: impl Fn(u64) -> bool) -> Vec<SpawnJob> {
+        let gone = |job: &SpawnJob| matches!(job.key, SpawnKey::Vehicle(id) if !wanted(id));
+        let (gone, jobs) = self.jobs.drain(..).partition(|(job, _)| gone(job));
+        self.jobs = jobs;
+        VecDeque::into_iter(gone).map(|(job, _)| job).collect()
+    }
+
+    pub fn clear(&mut self) -> Vec<SpawnJob> {
+        self.jobs.drain(..).map(|(job, _)| job).collect()
     }
 }
 
@@ -440,56 +573,6 @@ impl EntityStore {
         self.protected.clear();
         self.dead.clear();
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VehHost {
-    Local,
-    Peer(Uuid),
-}
-
-/// A vehicle somebody broadcasts as theirs (driving it, or parked: seat < 0).
-pub struct VehCandidate {
-    pub host: VehHost,
-    pub model: u64,
-    pub pos: Vec3,
-    pub seat: i8,
-}
-
-const HOST_ATTACH_DIST: f32 = 12.0;
-const HOST_KEEP_DIST: f32 = 30.0;
-
-/// Which broadcast vehicle a passenger is sitting in. Drivers beat parked cars, then the nearest wins;
-/// an established host is kept over a wider radius because both positions are latency-skewed.
-pub fn find_vehicle_host(
-    passenger: Uuid,
-    model: u64,
-    pos: Vec3,
-    previous: Option<VehHost>,
-    candidates: &[VehCandidate],
-) -> Option<VehHost> {
-    let usable = |c: &&VehCandidate| {
-        c.seat < 0 && c.host != VehHost::Peer(passenger) && c.model != 0 && c.model as u32 == model as u32
-    };
-    if let Some(prev) = previous {
-        if candidates
-            .iter()
-            .filter(usable)
-            .any(|c| c.host == prev && c.pos.dist2(pos) <= HOST_KEEP_DIST * HOST_KEEP_DIST)
-        {
-            return Some(prev);
-        }
-    }
-    candidates
-        .iter()
-        .filter(usable)
-        .filter(|c| c.pos.dist2(pos) <= HOST_ATTACH_DIST * HOST_ATTACH_DIST)
-        .min_by(|a, b| {
-            (a.seat != -1)
-                .cmp(&(b.seat != -1))
-                .then(a.pos.dist2(pos).total_cmp(&b.pos.dist2(pos)))
-        })
-        .map(|c| c.host)
 }
 
 const SHOT_HOLD_MS: u64 = 100;
@@ -746,7 +829,7 @@ impl InterpBuffer {
                 let t = ((render_time_ms - a.server_time_ms) as f32 / span).clamp(0.0, 1.0);
                 let mut ext = b.ext.clone();
                 ext.vel = a.ext.vel.lerp(b.ext.vel, t);
-                if a.ext.veh_model != 0 && a.ext.veh_model == b.ext.veh_model {
+                if a.ext.veh_model != 0 && (a.ext.veh_model, a.ext.veh_id) == (b.ext.veh_model, b.ext.veh_id) {
                     ext.veh_pos = a.ext.veh_pos.lerp(b.ext.veh_pos, t);
                     ext.veh_rot = Vec3 {
                         x: lerp_angle_rad(a.ext.veh_rot.x, b.ext.veh_rot.x, t),
@@ -795,8 +878,7 @@ pub fn flow_rescan_due(seen_objective: &str, objective: &str, since_scan_ms: u64
     seen_objective != objective && since_scan_ms >= 10_000
 }
 
-/// "No weapon" as the game names it; the wire also uses 0.
-pub const UNARMED: u32 = 0xA271_9263;
+pub use rfo_shared::UNARMED;
 const WEAPON_MIN_GAP_MS: u64 = 150;
 const WEAPON_RETRY_MIN_MS: u64 = 1000;
 const WEAPON_RETRY_MAX_MS: u64 = 30_000;
@@ -822,7 +904,7 @@ impl WeaponSync {
     }
 
     fn norm(weapon: u32) -> u32 {
-        if weapon == UNARMED { 0 } else { weapon }
+        if rfo_shared::is_unarmed(weapon) { 0 } else { weapon }
     }
 
     pub fn due(&self, now: u64, wanted: u32) -> bool {
@@ -855,6 +937,52 @@ impl WeaponSync {
     }
 }
 
+/// One evasive move. The game's own leaves the body lying for seconds, so it is cut once it has rolled. How long the
+/// body winds up for differs from one move to the next, so the clock runs from the moment it is down.
+/// [measured in the running game 2026-12-25, 30 times: down after 0.9 to 1.9 s, as the game picks | build 1794606036]
+#[derive(Default, Clone, Copy)]
+pub struct Dodge {
+    from: Option<u64>,
+    down: Option<u64>,
+}
+
+impl Dodge {
+    /// The head stands about 0.6 m above the middle of the body.
+    const DOWN_M: f32 = 0.0;
+    const ROLL_MS: u64 = 450;
+    const AT_MOST_MS: u64 = 2500;
+
+    pub const fn none() -> Self {
+        Self { from: None, down: None }
+    }
+
+    pub fn start(&mut self, now: u64) {
+        *self = Self { from: Some(now), down: None };
+    }
+
+    pub fn runs(&self) -> bool {
+        self.from.is_some()
+    }
+
+    /// True once, when the body has to be stood up.
+    pub fn is_over(&mut self, now: u64, head_m: Option<f32>) -> bool {
+        let Some(from) = self.from else { return false };
+        if self.down.is_none() && head_m.is_some_and(|m| m < Self::DOWN_M) {
+            self.down = Some(now);
+        }
+        let over = now.saturating_sub(from) >= Self::AT_MOST_MS
+            || self.down.is_some_and(|at| now.saturating_sub(at) >= Self::ROLL_MS);
+        if over {
+            self.forget();
+        }
+        over
+    }
+
+    pub fn forget(&mut self) {
+        *self = Self::none();
+    }
+}
+
 /// What has been applied to one replica ped. Replaced as a whole when the ped is.
 pub struct ReplicaPed {
     pub seated_car: [u64; 2],
@@ -864,6 +992,8 @@ pub struct ReplicaPed {
     pub last_bullet_ms: u64,
     pub last_move_mode: u8,
     pub was_jumping: bool,
+    pub was_dodging: bool,
+    pub dodge: Dodge,
     pub was_downed: bool,
     pub was_in_scenario: bool,
     pub was_melee: bool,
@@ -883,6 +1013,8 @@ impl Default for ReplicaPed {
             last_bullet_ms: 0,
             last_move_mode: 0,
             was_jumping: false,
+            was_dodging: false,
+            dodge: Dodge::default(),
             was_downed: false,
             was_in_scenario: false,
             was_melee: false,
@@ -983,6 +1115,73 @@ pub fn may_remove_car(car: [u64; 2], local: LocalCar) -> bool {
     }
 }
 
+/// The part of the map a player may not leave, seen from above; it has no floor and no ceiling.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fence {
+    west: f32,
+    south: f32,
+    east: f32,
+    north: f32,
+}
+
+impl Fence {
+    /// Someone put back stands this far inside the line.
+    const INSIDE_M: f32 = 0.25;
+    /// Further out than this they did not walk or drive there: only the server knows a safe spot to send them to.
+    const REACH_M: f32 = 25.0;
+    const SMALLEST_M: f32 = 20.0;
+
+    pub fn new(west: f32, south: f32, east: f32, north: f32) -> Option<Self> {
+        let sound = [west, south, east, north].iter().all(|v| v.is_finite());
+        (sound && east - west >= Self::SMALLEST_M && north - south >= Self::SMALLEST_M)
+            .then_some(Self { west, south, east, north })
+    }
+
+    /// For someone who stepped over the line: where they go, and the speed they keep, which never points outwards.
+    pub fn hold(&self, pos: Vec3, vel: Vec3) -> Option<(Vec3, Vec3)> {
+        let axis = |p: f32, v: f32, low: f32, high: f32| {
+            if p < low {
+                (low + Self::INSIDE_M, v.max(0.0), low - p)
+            } else if p > high {
+                (high - Self::INSIDE_M, v.min(0.0), p - high)
+            } else {
+                (p, v, 0.0)
+            }
+        };
+        let (x, vx, out_x) = axis(pos.x, vel.x, self.west, self.east);
+        let (y, vy, out_y) = axis(pos.y, vel.y, self.south, self.north);
+        let out = out_x.max(out_y);
+        (out > 0.0 && out <= Self::REACH_M).then_some((Vec3 { x, y, z: pos.z }, Vec3 { x: vx, y: vy, z: vel.z }))
+    }
+}
+
+/// What the camera sees: turns places in the world into places on a 16:9 screen, 0 to 1.
+#[derive(Debug, Clone, Copy)]
+pub struct CameraView {
+    pub pos: Vec3,
+    /// Radians.
+    pub pitch: f32,
+    pub yaw: f32,
+    pub fov: f32,
+}
+
+impl CameraView {
+    /// `None` behind the camera; a place beside the screen gives numbers outside 0 to 1.
+    pub fn project(&self, world: Vec3) -> Option<(f32, f32)> {
+        let ((sin_p, cos_p), (sin_y, cos_y)) = (self.pitch.sin_cos(), self.yaw.sin_cos());
+        let (dx, dy, dz) = (world.x - self.pos.x, world.y - self.pos.y, world.z - self.pos.z);
+        let depth = -dx * sin_y * cos_p + dy * cos_y * cos_p + dz * sin_p;
+        if depth <= 0.25 {
+            return None;
+        }
+        let right = dx * cos_y + dy * sin_y;
+        let up = dx * sin_y * sin_p - dy * cos_y * sin_p + dz * cos_p;
+        let tan_v = (self.fov * 0.5).tan();
+        let tan_h = tan_v * (16.0 / 9.0);
+        Some((0.5 + 0.5 * right / (depth * tan_h), 0.5 - 0.5 * up / (depth * tan_v)))
+    }
+}
+
 /// Released cars, with their model, that wait for the local player to get out.
 #[derive(Default)]
 pub struct HeldCars {
@@ -994,6 +1193,10 @@ impl HeldCars {
         if !self.cars.iter().any(|(_, c)| *c == car) {
             self.cars.push((model, car));
         }
+    }
+
+    pub fn has(&self, car: [u64; 2]) -> bool {
+        self.cars.iter().any(|(_, c)| *c == car)
     }
 
     /// Removes and returns every car that may be deleted now.
@@ -1031,6 +1234,18 @@ pub fn server_addr_candidates(
     Ok(found)
 }
 
+/// What stands above another player. The marks keep names and numbers in their own direction between Arabic words, as
+/// `T.bidi` of 00_ui_kit does.
+pub fn name_tag(name: &str, doing: &str, metres: f32, ping_ms: u32) -> String {
+    let ltr = |s: &str| format!("\u{200f}\u{202a}{s}\u{202c}\u{200f}");
+    let arabic = name.chars().any(|c| ('\u{0600}'..='\u{06ff}').contains(&c));
+    let name = if arabic { name.to_owned() } else { ltr(name) };
+    let ping = if ping_ms > 0 { ltr(&format!("{ping_ms} ms")) } else { String::new() };
+    let facts = [doing.to_owned(), ltr(&format!("{metres:.0}")) + " م", ping];
+    let facts: Vec<String> = facts.into_iter().filter(|f| !f.is_empty()).collect();
+    format!("\u{202b}{name} [{}]\u{202c}", facts.join(" • "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1055,6 +1270,16 @@ mod tests {
 
     fn chunk(a: &mut SnapshotAssembler, tick: u32, idx: u8, total: u8, id: u64) -> Vec<(Snapshot, bool)> {
         a.push_chunk(tick, tick as u64, idx, total, WorldEnvState::default(), Vec::new(), vec![ent(id)])
+    }
+
+    #[test]
+    fn a_name_tag_reads_from_the_right() {
+        let plain = |t: String| t.replace(['\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}'], "");
+        assert_eq!(plain(name_tag("Player", "", 1.2, 396)), "Player [1 م • 396 ms]");
+        assert_eq!(plain(name_tag("عادل", "مركبة", 40.0, 0)), "عادل [مركبة • 40 م]");
+        let tag = name_tag("Player", "", 1.2, 396);
+        assert!(tag.starts_with("\u{202b}\u{200f}\u{202a}Player\u{202c}\u{200f} ["), "{tag:?}");
+        assert!(tag.contains("\u{202a}396 ms\u{202c}"), "the unit stays with its number: {tag:?}");
     }
 
     #[test]
@@ -1126,26 +1351,6 @@ mod tests {
         s.despawn(1, 6_000);
         s.apply(&[ent(1)], true, 6_100);
         assert!(s.snapshot_map().is_empty());
-    }
-
-    #[test]
-    fn passenger_attaches_to_driver_not_parked_twin() {
-        let me = Uuid::from_u128(1);
-        let driver = Uuid::from_u128(2);
-        let parked = Uuid::from_u128(3);
-        let at = |x: f32| Vec3 { x, y: 100.0, z: 0.0 };
-        let cands = [
-            VehCandidate { host: VehHost::Peer(parked), model: 7, pos: at(101.0), seat: -128 },
-            VehCandidate { host: VehHost::Peer(driver), model: 7, pos: at(108.0), seat: -1 },
-            VehCandidate { host: VehHost::Peer(me), model: 7, pos: at(100.0), seat: -1 },
-        ];
-        assert_eq!(find_vehicle_host(me, 7, at(100.0), None, &cands), Some(VehHost::Peer(driver)));
-        assert_eq!(find_vehicle_host(me, 8, at(100.0), None, &cands), None);
-        assert_eq!(find_vehicle_host(me, 7, at(130.0), None, &cands), None);
-        assert_eq!(
-            find_vehicle_host(me, 7, at(130.0), Some(VehHost::Peer(driver)), &cands),
-            Some(VehHost::Peer(driver))
-        );
     }
 
     #[test]
@@ -1236,6 +1441,29 @@ mod tests {
         assert!((x(1012) - 1.2).abs() < 0.001);
         assert!((x(1026) - 2.6).abs() < 0.001);
         assert!((x(5000) - 12.6).abs() < 0.001, "extrapolation stops at 110 ms");
+    }
+
+    #[test]
+    fn nothing_slides_from_one_vehicle_to_the_next_one_of_the_model() {
+        let between = |ids: [u64; 2]| {
+            let mut b = InterpBuffer::new();
+            for (tick, veh_id, x) in [(1, ids[0], 0.0), (2, ids[1], 10.0)] {
+                let ext = PeerExtState { veh_model: 7, veh_id, veh_pos: at(x), ..Default::default() };
+                let server_time_ms = 1000 + u64::from(tick) * 16;
+                b.push(SnapshotSample {
+                    server_time_ms,
+                    tick,
+                    pos: at(x),
+                    heading: 0.0,
+                    health: 100.0,
+                    in_vehicle: true,
+                    ext,
+                });
+            }
+            b.sample(1024).unwrap().ext.veh_pos.x
+        };
+        assert_eq!(between([40, 40]), 5.0);
+        assert_eq!(between([40, 41]), 10.0);
     }
 
     /// 60 Hz send and server tick with jitter; returns the RMS (m) of the on-screen error around its
@@ -1380,7 +1608,7 @@ mod session_tests {
     #[test]
     fn failed_weapon_is_retried_but_not_every_frame() {
         let mut w = WeaponSync::default();
-        assert!(!w.due(0, 0) && !w.due(0, UNARMED));
+        assert!(!w.due(0, 0) && !w.due(0, UNARMED) && !w.due(0, 0xA271_9263));
         assert!(w.due(0, 7));
         w.record(0, 7, false);
         assert!(!w.due(16, 7));
@@ -1502,6 +1730,21 @@ mod session_tests {
             assert!((heading_to_game(deg) - rad).abs() < 1e-3, "{rad} -> {deg}");
         }
         assert_eq!(heading_from_game(f32::NAN), 0.0);
+        let near = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 1e-3 && (a.1 - b.1).abs() < 1e-3;
+        let mut own = Dodge::default();
+        assert!(!own.runs() && !own.is_over(9_999, Some(-0.5)));
+        own.start(10_000);
+        assert!(!own.is_over(11_900, Some(0.4)) && own.runs(), "still winding up");
+        assert!(!own.is_over(12_000, Some(-0.2)) && !own.is_over(12_449, Some(0.3)), "down, and rolling");
+        assert!(own.is_over(12_450, Some(-0.2)) && !own.is_over(12_500, Some(-0.2)) && !own.runs(), "stood up once");
+        own.start(20_000);
+        assert!(!own.is_over(22_499, None) && own.is_over(22_500, None), "never seen down");
+        own.start(30_000);
+        own.forget();
+        assert!(!own.is_over(40_000, None), "shot down on the way");
+        assert!(near(dodge_way((3.0, -4.0), 1.0), (0.6, -0.8)), "along the movement");
+        assert!(near(dodge_way((0.1, 0.0), 0.0), (0.0, 1.0)), "north is ahead at 0");
+        assert!(near(dodge_way((f32::NAN, 0.0), heading_to_game(90.0)), (-1.0, 0.0)), "west at 90 degrees");
         assert!((heading_gap_deg(350.0, 10.0) - 20.0).abs() < 1e-3);
         assert!((heading_gap_deg(10.0, 350.0) + 20.0).abs() < 1e-3);
     }
@@ -1551,11 +1794,189 @@ mod session_tests {
         assert!(d.request(k, 5_000) && d.request(k, 5_000 + SPAWN_LOST_MS));
         assert_eq!(d.finish(k, got, 40_000), None);
         assert_eq!(d.finish(k, got, 40_001), Some((k, got)));
+        // One that was called off is not waited for.
+        assert!(d.request(SpawnKey::Npc(8), 50_000));
+        d.cancel(SpawnKey::Npc(8));
+        assert!(!d.busy(SpawnKey::Npc(8), 50_001) && d.request(SpawnKey::Npc(8), 50_001));
+    }
+
+    fn spawn(key: SpawnKey, model: u64, can_wait: bool) -> SpawnJob {
+        let spot = (can_wait && matches!(key, SpawnKey::Vehicle(_))).then(|| {
+            let (who, pos) = (Uuid::nil(), Vec3::default());
+            (Report { who, id: 0, claim: 1, seat: 127, model, pos, rot: pos, vel: pos, street: true }, vec![[9, 9]])
+        });
+        SpawnJob { key, model, fallback: 0, pos: Vec3::default(), heading_deg: 0.0, can_wait, spot }
+    }
+
+    /// Ten vehicles that stand somewhere, with their number as the model.
+    fn parked() -> SpawnQueue {
+        let mut q = SpawnQueue::default();
+        (1..=10).for_each(|id| q.add(spawn(SpawnKey::Vehicle(id), id, true)));
+        q
+    }
+
+    fn all_in_order(q: &mut SpawnQueue) -> Vec<SpawnKey> {
+        std::iter::from_fn(|| q.next(0, |_| true)).map(|(job, _)| job.key).collect()
+    }
+
+    #[test]
+    fn a_vehicle_somebody_drives_off_with_is_the_next_one() {
+        let (mut q, key) = (parked(), SpawnKey::Vehicle(10));
+        let (there, on) = (Vec3 { x: 80.0, y: 9.0, z: 5.0 }, Vec3 { x: 95.0, y: 9.0, z: 5.0 });
+        q.hurry(key, there, 30.0);
+        q.hurry(key, on, 40.0);
+        let (job, has_model) = q.next(0, |_| true).unwrap();
+        assert!(job.key == key && !job.can_wait && has_model);
+        assert!(job.spot.is_none(), "what stands in its old place does not matter any more");
+        assert_eq!((job.pos, job.heading_deg), (on, 40.0), "under its driver");
+        assert_eq!(all_in_order(&mut q), (1..=9).map(SpawnKey::Vehicle).collect::<Vec<_>>());
+        q.hurry(key, there, 30.0);
+        assert!(q.next(0, |_| true).is_none(), "nothing is spawned that nobody asked for");
+    }
+
+    #[test]
+    fn a_vehicle_nobody_wants_any_more_does_not_come() {
+        let (mut q, friend) = (parked(), SpawnKey::PeerPed(Uuid::from_u128(3)));
+        q.add(spawn(SpawnKey::Vehicle(20), 20, false));
+        q.add(spawn(friend, 1, false));
+        assert!(q.next(0, |m| m > 20).is_some_and(|(job, _)| job.key == friend));
+        q.add(spawn(friend, 1, false));
+        let gone: Vec<SpawnKey> = q.give_up(|id| (3..=5).contains(&id)).iter().map(|job| job.key).collect();
+        assert_eq!((gone.len(), gone[0]), (8, SpawnKey::Vehicle(20)), "not even one that was driven");
+        assert_eq!(all_in_order(&mut q), [&[friend][..], &[3, 4, 5].map(SpawnKey::Vehicle)].concat());
+        assert!(q.give_up(|_| false).is_empty());
+    }
+
+    #[test]
+    fn a_vehicle_that_waits_for_its_model_can_still_be_driven_off() {
+        let (mut q, key) = (parked(), SpawnKey::Vehicle(1));
+        assert!(q.next(0, |_| false).is_none());
+        q.hurry(key, Vec3 { x: 80.0, ..Vec3::default() }, 0.0);
+        let (job, _) = q.next(16, |_| true).unwrap();
+        assert!(job.key == key && job.spot.is_none() && job.pos.x == 80.0);
+    }
+
+    #[test]
+    fn a_driven_vehicle_waits_for_no_model_but_its_own() {
+        let mut q = parked();
+        let friend = SpawnKey::PeerPed(Uuid::from_u128(3));
+        assert!(q.next(0, |_| false).is_none(), "the first one's model is on its way");
+        q.add(spawn(SpawnKey::Vehicle(20), 20, false));
+        q.add(spawn(SpawnKey::Vehicle(21), 21, false));
+        assert!(q.next(0, |m| m < 20).is_none(), "nothing else comes in between");
+        assert_eq!(q.next(0, |m| m != 21).unwrap().0.key, SpawnKey::Vehicle(20), "whichever is there first");
+        // A body holds up the fiber while it loads: vehicles that are ready go before it, the others load meanwhile.
+        q.add(spawn(friend, 1, false));
+        q.add(spawn(SpawnKey::Vehicle(22), 22, false));
+        assert_eq!(q.next(0, |m| m == 21).unwrap().0.key, SpawnKey::Vehicle(21));
+        assert_eq!(q.next(0, |_| false).unwrap().0.key, friend);
+        assert_eq!(q.next(0, |_| true).unwrap().0.key, SpawnKey::Vehicle(22));
+        assert_eq!(q.next(0, |_| true).unwrap().0.key, SpawnKey::Vehicle(1));
+    }
+
+    #[test]
+    fn a_driven_vehicle_does_not_wait_for_the_pause_between_parked_ones() {
+        let mut q = parked();
+        q.rest(150);
+        assert!(q.next(149, |_| true).is_none());
+        q.hurry(SpawnKey::Vehicle(5), Vec3::default(), 0.0);
+        assert_eq!(q.next(149, |_| true).unwrap().0.key, SpawnKey::Vehicle(5));
+        assert!(q.next(149, |_| true).is_none());
+        assert_eq!(q.next(150, |_| true).unwrap().0.key, SpawnKey::Vehicle(1));
+    }
+
+    #[test]
+    fn a_model_that_never_comes_does_not_hold_up_the_others() {
+        let mut q = parked();
+        let looks = |q: &mut SpawnQueue| {
+            let look = |n| q.next(0, |m| m != 1 && m != 20).map(|(job, has_model)| (n, job.key, has_model));
+            (0..).find_map(look).unwrap()
+        };
+        assert_eq!(looks(&mut q), (MODEL_FRAMES, SpawnKey::Vehicle(1), false));
+        assert_eq!(looks(&mut q), (0, SpawnKey::Vehicle(2), true));
+        q.add(spawn(SpawnKey::Vehicle(20), 20, false));
+        assert_eq!(looks(&mut q), (MODEL_FRAMES, SpawnKey::Vehicle(3), true), "not even one that is driven");
+        q.rest(150);
+        assert!(q.next(149, |m| m != 20).is_none(), "the others still come one after the other");
+        assert_eq!(q.next(149, |_| true).unwrap().0.key, SpawnKey::Vehicle(20), "at once when its model does come");
+        let mut q = SpawnQueue::default();
+        q.add(spawn(SpawnKey::Vehicle(20), 20, false));
+        assert_eq!(looks(&mut q), (2 * MODEL_FRAMES, SpawnKey::Vehicle(20), false));
+    }
+
+    #[test]
+    fn asked_for_again_a_spawn_is_still_one() {
+        let mut q = parked();
+        q.add(spawn(SpawnKey::Vehicle(2), 2, true));
+        q.add(spawn(SpawnKey::Vehicle(3), 3, false));
+        let order = [3, 1, 2, 4, 5, 6, 7, 8, 9, 10].map(SpawnKey::Vehicle);
+        assert_eq!(all_in_order(&mut q), order, "and one that can wait keeps its turn");
+        q.add(spawn(SpawnKey::Vehicle(4), 4, true));
+        assert_eq!(q.clear().len(), 1);
+        assert!(q.next(0, |_| true).is_none());
+    }
+
+    #[test]
+    fn a_stand_in_makes_way_for_the_right_model() {
+        let (lucia, pilot) = (0x6B13_B6B4_3F95_9856, 0x1234_5678_9ABC_DEF0);
+        assert!(!wants_real_model(lucia, pilot, 5_000, 5_000 + REAL_MODEL_MS - 1));
+        assert!(wants_real_model(lucia, pilot, 5_000, 5_000 + REAL_MODEL_MS));
+        assert!(wants_real_model(lucia, pilot, 5_000, 900_000), "for as long as it takes");
+        assert!(!wants_real_model(pilot, pilot, 0, 900_000), "it is there");
+        assert!(!wants_real_model(pilot, pilot & 0xFFFF_FFFF, 0, 900_000), "the same one in 32 bit");
+    }
+
+    #[test]
+    fn a_body_on_its_way_to_a_player_is_told_from_an_npcs() {
+        let mut d = SpawnDesk::default();
+        let body = |ent| Spawned { wanted: 1, model: 1, ent };
+        assert_eq!(d.finish(SpawnKey::Npc(7), body([5, 6]), 0), None);
+        assert_eq!(d.finish(SpawnKey::PeerPed(Uuid::from_u128(3)), body([7, 8]), 0), None);
+        assert!(d.holds_player([7, 8]) && !d.holds_player([5, 6]) && !d.holds_player([7, 6]));
+        d.take(SpawnKey::PeerPed(Uuid::from_u128(3)));
+        assert!(!d.holds_player([7, 8]));
     }
 
     #[test]
     fn a_calm_npc_goes_back_to_the_game() {
         assert!(!npc_lease_over(10_000, 0));
         assert!(npc_lease_over(NPC_CALM_MS, 0));
+    }
+
+    #[test]
+    fn a_fence_stops_people_without_stopping_them_along_it() {
+        let at = |x: f32, y: f32| Vec3 { x, y, z: 5.0 };
+        let f = Fence::new(0.0, 0.0, 100.0, 200.0).unwrap();
+        assert_eq!(f.hold(at(50.0, 50.0), at(90.0, 0.0)), None, "inside, whatever the speed");
+        assert_eq!(f.hold(at(100.0, 200.0), at(9.0, 9.0)), None, "on the line is inside");
+        let (pos, vel) = f.hold(at(101.0, 50.0), at(30.0, 7.0)).unwrap();
+        assert_eq!((pos, vel), (at(99.75, 50.0), at(0.0, 7.0)), "slides along");
+        let (pos, vel) = f.hold(at(-0.5, 203.0), at(-4.0, 9.0)).unwrap();
+        assert_eq!((pos, vel), (at(0.25, 199.75), at(0.0, 0.0)), "in a corner");
+        assert_eq!(f.hold(at(-0.5, 50.0), at(6.0, 0.0)).unwrap().1, at(6.0, 0.0), "on the way back in");
+        assert_eq!(f.hold(at(400.0, 50.0), at(0.0, 0.0)), None, "too far to be put back from here");
+        assert_eq!(f.hold(at(f32::NAN, 50.0), at(0.0, 0.0)), None);
+        for bad in [[0.0, 0.0, 10.0, 200.0], [100.0, 0.0, 0.0, 200.0], [0.0, 0.0, f32::INFINITY, 200.0]] {
+            assert_eq!(Fence::new(bad[0], bad[1], bad[2], bad[3]), None);
+        }
+    }
+
+    #[test]
+    fn the_camera_puts_the_world_on_the_screen() {
+        let at = |x: f32, y: f32, z: f32| Vec3 { x, y, z };
+        let mut v = CameraView { pos: at(0.0, 0.0, 10.0), pitch: 0.0, yaw: 0.0, fov: 60f32.to_radians() };
+        let near = |a: Option<(f32, f32)>, b: (f32, f32)| {
+            let a = a.unwrap();
+            assert!((a.0 - b.0).abs() < 1e-3 && (a.1 - b.1).abs() < 1e-3, "{a:?} {b:?}");
+        };
+        near(v.project(at(0.0, 20.0, 10.0)), (0.5, 0.5)); // yaw 0 looks north
+        assert_eq!(v.project(at(0.0, -20.0, 10.0)), None);
+        assert!(v.project(at(5.0, 20.0, 10.0)).unwrap().0 > 0.5, "east is on the right");
+        near(v.project(at(0.0, 20.0, 10.0 + 20.0 * 30f32.to_radians().tan())), (0.5, 0.0));
+        assert!(v.project(at(300.0, 20.0, 10.0)).unwrap().0 > 1.0, "beside the screen");
+        v.yaw = 90f32.to_radians();
+        near(v.project(at(-20.0, 0.0, 10.0)), (0.5, 0.5)); // turning left looks west
+        (v.yaw, v.pitch) = (0.0, -45f32.to_radians());
+        near(v.project(at(0.0, 10.0, 0.0)), (0.5, 0.5));
     }
 }

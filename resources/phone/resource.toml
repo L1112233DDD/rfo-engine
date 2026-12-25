@@ -1,0 +1,4 @@
+name = "phone"
+description = "The SMSM Phone: Home Screen, Themes And Apps On The Phone In The Character's Hand"
+server_scripts = ["server/main.lua"]
+client_scripts = ["client/look.lua", "client/phone.lua", "client/spot.lua"]

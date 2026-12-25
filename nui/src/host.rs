@@ -33,6 +33,12 @@ const CALLBACK_TIMEOUT: Duration = Duration::from_secs(10);
 /// Escape gives the player the game back even when a page forgets to close.
 const ESCAPE_GRACE: Duration = Duration::from_secs(1);
 const MAX_BODY: usize = 256 * 1024;
+/// Unanswered requests of one page; a page that asks in a loop must not crowd out the others.
+const MAX_PENDING: usize = 64;
+/// A page that crashes again and again is given up.
+const MAX_CRASHES: u32 = 3;
+/// Set by a parent process that shows web pages itself, and stronger than what is asked for here.
+const INHERITED: [&str; 2] = ["WEBVIEW2_USER_DATA_FOLDER", "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"];
 const PAGE_HEADERS: &str = "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\
     Content-Security-Policy: connect-src 'self' https: wss:; object-src 'none'";
 
@@ -68,6 +74,8 @@ pub fn spawn(opts: Options, cmds: Receiver<Cmd>, events: Sender<Event>, status: 
             }
             Err(e) => format!("WebView2 did not start: {e}"),
         };
+        // Windows gives the number of an ended thread to the next one.
+        waker.0.store(0, Ordering::Release);
         log(&format!("[nui] {end}; menus fall back to plain Lua"));
         set(Status::Failed(end));
     });
@@ -77,6 +85,7 @@ pub fn spawn(opts: Options, cmds: Receiver<Cmd>, events: Sender<Event>, status: 
 }
 
 struct Pending {
+    resource: String,
     args: ICoreWebView2WebResourceRequestedEventArgs,
     deferral: ICoreWebView2Deferral,
     since: Instant,
@@ -101,6 +110,7 @@ struct Host {
     /// Messages for the root page from before it was loaded.
     early: RefCell<Vec<String>>,
     visible: RefCell<HashSet<String>>,
+    crashes: RefCell<HashMap<String, u32>>,
     focus: RefCell<Option<Focus>>,
     escape_at: Cell<Option<Instant>>,
     pending: RefCell<HashMap<u64, Pending>>,
@@ -118,6 +128,9 @@ impl Host {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let hwnd = create_window()?;
         std::fs::create_dir_all(&opts.data_dir).map_err(|e| windows::core::Error::new(E_FAIL, e.to_string()))?;
+        for name in INHERITED {
+            std::env::remove_var(name);
+        }
 
         let env = {
             let slot = Rc::new(RefCell::new(None));
@@ -194,6 +207,7 @@ impl Host {
             root_loaded: Cell::new(false),
             early: Default::default(),
             visible: Default::default(),
+            crashes: Default::default(),
             focus: Default::default(),
             escape_at: Default::default(),
             pending: Default::default(),
@@ -270,9 +284,7 @@ impl Host {
         wv.add_ProcessFailed(
             &ProcessFailedEventHandler::create(Box::new(move |_, args| {
                 let (Some(me), Some(args)) = (me.upgrade(), args) else { return Ok(()) };
-                let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND_UNKNOWN_PROCESS_EXITED;
-                args.ProcessFailedKind(&mut kind)?;
-                me.on_process_failed(kind)
+                me.on_process_failed(&args)
             })),
             &mut token,
         )?;
@@ -284,7 +296,11 @@ impl Host {
                 let (mut key, mut kind) = (0, COREWEBVIEW2_KEY_EVENT_KIND_KEY_UP);
                 args.VirtualKey(&mut key)?;
                 args.KeyEventKind(&mut kind)?;
-                if key == u32::from(VK_ESCAPE.0) && kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN && me.escape_at.get().is_none() {
+                let mut press = Default::default();
+                args.PhysicalKeyStatus(&mut press)?;
+                // The Esc that opened the page may still be held.
+                let pressed = kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN && !press.WasKeyDown.as_bool();
+                if key == u32::from(VK_ESCAPE.0) && pressed && me.escape_at.get().is_none() {
                     me.escape_at.set(Some(Instant::now()));
                 }
                 Ok(())
@@ -313,7 +329,7 @@ impl Host {
                     self.layout();
                 }
                 self.keep_focus();
-                self.expire();
+                self.give_up(504, |p| p.since.elapsed() > CALLBACK_TIMEOUT);
             } else {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -355,6 +371,8 @@ impl Host {
     unsafe fn set_pages(&self, pages: Vec<Page>) {
         self.release_focus();
         self.visible.borrow_mut().clear();
+        self.crashes.borrow_mut().clear();
+        self.give_up(503, |_| true);
         let list: Vec<_> = pages
             .iter()
             .map(|p| serde_json::json!({ "resource": p.resource, "url": page_url(&p.resource, &p.entry) }))
@@ -403,24 +421,57 @@ impl Host {
         }
     }
 
-    unsafe fn on_process_failed(&self, kind: COREWEBVIEW2_PROCESS_FAILED_KIND) -> windows::core::Result<()> {
+    unsafe fn on_process_failed(&self, args: &ICoreWebView2ProcessFailedEventArgs) -> windows::core::Result<()> {
+        let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND_UNKNOWN_PROCESS_EXITED;
+        args.ProcessFailedKind(&mut kind)?;
         (self.opts.log)(&format!("[nui] browser process failed, kind {}", kind.0));
         match kind {
             COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED => {
                 *self.dead.borrow_mut() = Some("the browser process exited".into());
                 Ok(())
             }
-            COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
-            | COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED => {
-                self.release_focus();
-                self.visible.borrow_mut().clear();
-                self.root_loaded.set(false);
-                *self.early.borrow_mut() = vec![self.pages_message()];
-                self.layout();
-                self.webview.Reload()
-            }
+            COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED => match failed_pages(args) {
+                Ok(pages) => {
+                    for resource in pages {
+                        self.give_up(503, |p| p.resource == resource);
+                        let count = self.crashes.borrow().get(&resource).map_or(1, |n| n + 1);
+                        self.crashes.borrow_mut().insert(resource.clone(), count);
+                        (self.opts.log)(&format!("[nui] {resource}: the page crashed, {count} of {MAX_CRASHES}"));
+                        if count < MAX_CRASHES {
+                            self.close(&resource);
+                            self.post(serde_json::json!({ "type": "reload", "resource": resource }).to_string());
+                        } else {
+                            self.set_visible(&resource, false);
+                            self.files.borrow_mut().remove(&resource);
+                            let _ = self.events.send(Event::Lost { resource });
+                        }
+                    }
+                    Ok(())
+                }
+                Err(_) => self.reload_all(),
+            },
+            COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED => self.reload_all(),
             // The browser restarts its helper processes by itself.
             _ => Ok(()),
+        }
+    }
+
+    unsafe fn reload_all(&self) -> windows::core::Result<()> {
+        let shown: Vec<String> = self.visible.borrow().iter().cloned().collect();
+        for resource in shown {
+            self.close(&resource);
+        }
+        self.give_up(503, |_| true);
+        self.root_loaded.set(false);
+        *self.early.borrow_mut() = vec![self.pages_message()];
+        self.webview.Reload()
+    }
+
+    /// Hides a page its script still thinks is open.
+    unsafe fn close(&self, resource: &str) {
+        if self.visible.borrow().contains(resource) {
+            self.set_visible(resource, false);
+            let _ = self.events.send(Event::Closed { resource: resource.into() });
         }
     }
 
@@ -453,10 +504,13 @@ impl Host {
                 let Some(body) = body.and_then(|b| String::from_utf8(b).ok()) else {
                     return self.respond(&args, 413, "text/plain", b"");
                 };
+                if self.pending.borrow().values().filter(|p| p.resource == resource).count() >= MAX_PENDING {
+                    return self.respond(&args, 429, "text/plain", b"");
+                }
                 let id = self.next_id.get();
                 self.next_id.set(id + 1);
                 let deferral = args.GetDeferral()?;
-                self.pending.borrow_mut().insert(id, Pending { args, deferral, since: Instant::now() });
+                self.pending.borrow_mut().insert(id, Pending { resource: resource.clone(), args, deferral, since: Instant::now() });
                 let _ = self.events.send(Event::Callback { id, resource, name, body });
                 Ok(())
             }
@@ -490,11 +544,10 @@ impl Host {
         let _ = p.deferral.Complete();
     }
 
-    unsafe fn expire(&self) {
-        let late: Vec<u64> =
-            self.pending.borrow().iter().filter(|(_, p)| p.since.elapsed() > CALLBACK_TIMEOUT).map(|(id, _)| *id).collect();
-        for id in late {
-            self.reply(id, 504, "null");
+    unsafe fn give_up(&self, status: u16, on: impl Fn(&Pending) -> bool) {
+        let ids: Vec<u64> = self.pending.borrow().iter().filter(|(_, p)| on(p)).map(|(id, _)| *id).collect();
+        for id in ids {
+            self.reply(id, status, "null");
         }
     }
 
@@ -503,11 +556,16 @@ impl Host {
     unsafe fn layout(&self) {
         if !IsWindow(self.game.get()).as_bool() {
             self.game.set(find_game(self.opts.game_class, self.hwnd).unwrap_or_default());
+            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, self.game.get().0 as isize);
         }
         let game = self.game.get();
         let front = GetForegroundWindow();
         let in_front = !self.opts.only_in_front || pid_of(front) == GetCurrentProcessId();
-        let wanted = !self.visible.borrow().is_empty() && !game.is_invalid() && !IsIconic(game).as_bool() && in_front;
+        let wanted = !self.visible.borrow().is_empty()
+            && !game.is_invalid()
+            && !IsIconic(game).as_bool()
+            && in_front
+            && !(self.opts.covered)();
 
         if wanted {
             let mut client = RECT::default();
@@ -538,7 +596,10 @@ impl Host {
         self.post(serde_json::json!({ "type": "focus", "resource": focus.resource }).to_string());
         *self.focus.borrow_mut() = Some(focus);
         self.layout();
-        self.activate();
+        // From another program the player comes back first, see `keep_focus`.
+        if !self.opts.only_in_front || pid_of(GetForegroundWindow()) == GetCurrentProcessId() {
+            self.activate();
+        }
     }
 
     unsafe fn activate(&self) {
@@ -563,8 +624,7 @@ impl Host {
     unsafe fn keep_focus(&self) {
         let Some(focus) = self.focus.borrow().clone() else { return };
         if self.escape_at.get().is_some_and(|t| t.elapsed() > ESCAPE_GRACE) {
-            self.set_visible(&focus.resource, false);
-            let _ = self.events.send(Event::FocusLost { resource: focus.resource });
+            self.close(&focus.resource);
             return;
         }
         if !self.shown.get() {
@@ -586,6 +646,25 @@ fn to_win(e: Error) -> windows::core::Error {
         Error::WindowsError(e) => e,
         other => windows::core::Error::new(E_FAIL, format!("{other:?}")),
     }
+}
+
+/// The pages whose process died.
+unsafe fn failed_pages(args: &ICoreWebView2ProcessFailedEventArgs) -> windows::core::Result<Vec<String>> {
+    let frames = args.cast::<ICoreWebView2ProcessFailedEventArgs2>()?.FrameInfosForFailedProcess()?.GetIterator()?;
+    let mut pages = Vec::new();
+    let mut more = BOOL::default();
+    frames.HasCurrent(&mut more)?;
+    while more.as_bool() {
+        let mut url = PWSTR::null();
+        frames.GetCurrent()?.Source(&mut url)?;
+        if let Route::File { resource, .. } = route("GET", &take_pwstr(url)) {
+            if !pages.contains(&resource) {
+                pages.push(resource);
+            }
+        }
+        frames.MoveNext(&mut more)?;
+    }
+    Ok(pages)
 }
 
 /// `None` when it is larger than a page may send.
@@ -617,7 +696,14 @@ unsafe fn create_window() -> windows::core::Result<HWND> {
     unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         match msg {
             WM_ERASEBKGND => LRESULT(1),
-            WM_CLOSE => LRESULT(0),
+            // Alt+F4 over a page is meant for the game under it.
+            WM_CLOSE => {
+                let game = HWND(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut c_void);
+                if !game.is_invalid() {
+                    let _ = PostMessageW(game, WM_CLOSE, wp, lp);
+                }
+                LRESULT(0)
+            }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
     }
@@ -700,4 +786,27 @@ unsafe fn find_game(class: &str, ours: HWND) -> Option<HWND> {
     let mut s = Search { class, ours, best: None };
     let _ = EnumWindows(Some(visit), LPARAM(&mut s as *mut Search as isize));
     s.best.map(|(_, h)| h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nobody_is_woken_once_the_browser_is_gone() {
+        let nui = crate::Nui::start(Options {
+            // There is no folder below a file, so this ends before a browser starts.
+            data_dir: std::env::current_exe().unwrap().join("pages"),
+            game_class: "",
+            log: |_| {},
+            only_in_front: true,
+            covered: || false,
+        });
+        let start = Instant::now();
+        while !matches!(nui.status(), Status::Failed(_)) {
+            assert!(start.elapsed() < Duration::from_secs(10), "{:?}", nui.status());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(nui.waker.0.load(Ordering::Acquire), 0, "Windows gives the number to another thread");
+    }
 }

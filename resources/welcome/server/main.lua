@@ -17,9 +17,3 @@ rfo.on_chat(function(name, text)
         rfo.broadcast("Pong from RFO EU Milan (Lua 5.4 Server) -> " .. name)
     end
 end)
-
-rfo.on_net("welcome:client_ready", function(player_id, player_name, _payload)
-    local role = rfo.get_role(player_id)
-    local msg = string.format("RFO EU Connected (%s) | Role: %s", player_name, role)
-    rfo.emit_client(player_id, "welcome:banner", msg)
-end)

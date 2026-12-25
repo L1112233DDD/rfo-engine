@@ -74,6 +74,7 @@ fn main() {
             game_class: "rfoNuiDemo",
             log: |l| println!("{l}"),
             only_in_front: false,
+            covered: || false,
         });
         nui.set_pages(vec![Page {
             resource: "demo_ui".into(),

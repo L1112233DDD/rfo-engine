@@ -6,6 +6,12 @@ local online_names = {} -- id -> name
 local host_id = nil
 local host_name = rfo.kv_get("coop:host_name") or ""
 
+-- The game's name for a weather is a 32-bit hash; anything else cannot be set in the others' games.
+local function weather_hash(s)
+    local n = math.tointeger(tonumber(s))
+    return n and n >= 0 and n <= 0xFFFFFFFF and n or nil
+end
+
 local state = {
     nodes_csv       = rfo.kv_get("coop:active_nodes") or "",
     primary_node    = rfo.kv_get("coop:primary_node") or "",
@@ -15,7 +21,7 @@ local state = {
     objective       = rfo.kv_get("coop:objective") or "",
     hour            = tonumber(rfo.kv_get("coop:hour") or "12") or 12,
     minute          = tonumber(rfo.kv_get("coop:minute") or "0") or 0,
-    weather         = tonumber(rfo.kv_get("coop:weather") or "0") or 0,
+    weather         = weather_hash(rfo.kv_get("coop:weather") or "0") or 0,
     has_wp          = 0,
     wp_x            = 0.0,
     wp_y            = 0.0,
@@ -45,6 +51,9 @@ local function set_host(id, name)
     host_id = id
     if name then
         host_name = name
+    end
+    if _G._rfo_tell then
+        _G._rfo_tell("*", "leader", id)
     end
 end
 
@@ -148,9 +157,38 @@ local function send_state_to_all()
     end
 end
 
--- The leader name saved by older versions can differ in case from the account name.
-local function same_name(a, b)
-    return string.lower(a) == string.lower(b)
+-- Who leads when several are in the story: admins before others, then by place: the saved leader, then whoever came
+-- first. A visit to PvP or a lost connection costs nobody their place; whoever leads meanwhile only stands in.
+-- In lower case: the name saved by older versions can differ in case from the account name.
+local place, last_place = {}, 0
+local saved_name = host_name
+if saved_name ~= "" then
+    place[string.lower(saved_name)] = 0
+end
+local first_place = 0
+
+local function rank(id, name)
+    name = string.lower(name)
+    if not place[name] then
+        last_place = last_place + 1
+        place[name] = last_place
+    end
+    return place[name] + (rfo.get_role(id) == "admin" and 0 or 1000000)
+end
+
+local function save_leader(name)
+    saved_name = name
+    first_place = first_place - 1
+    place[string.lower(name)] = first_place
+    rfo.kv_set("coop:host_name", name)
+end
+
+local function lead(id, name)
+    set_host(id, name)
+    if saved_name == "" then
+        save_leader(name)
+    end
+    rfo.log(string.format("[StoryCoop] Story Leader active: %s", host_name))
 end
 
 local function elect_host_if_needed()
@@ -158,71 +196,78 @@ local function elect_host_if_needed()
         return
     end
     set_host(nil)
-    -- 1. Prefer saved host_name if online
-    if host_name ~= "" then
-        for pid, pname in pairs(online_names) do
-            if same_name(pname, host_name) then
-                set_host(pid, pname)
-                return
-            end
+    local best, best_id = math.huge, nil
+    for pid, pname in pairs(online_names) do
+        local r = rank(pid, pname)
+        if r < best then
+            best, best_id = r, pid
         end
     end
-    -- 2. Prefer any online admin
-    for pid, pname in pairs(online_names) do
-        if rfo.get_role(pid) == "admin" then
-            set_host(pid, pname)
-            rfo.kv_set("coop:host_name", host_name)
-            rfo.log(string.format("[StoryCoop] Elected admin '%s' as Story Leader", host_name))
-            return
-        end
-    end
-    -- 3. Fallback to first online player
-    for pid, pname in pairs(online_names) do
-        set_host(pid, pname)
-        rfo.log(string.format("[StoryCoop] Elected '%s' as temporary Story Leader", host_name))
-        return
+    if best_id then
+        lead(best_id, online_names[best_id])
     end
 end
 
-rfo.on_join(function(id, name)
+-- Only players in the story mode take part. Without the arrival screen (char_select) everyone does.
+local function join_story(id, name)
     online_names[id] = name
-    -- If joining player is admin and current host is non-admin (or saved leader rejoined), promote cleanly
-    if (host_name ~= "" and same_name(name, host_name)) or (rfo.get_role(id) == "admin" and (not host_id or rfo.get_role(host_id) ~= "admin")) then
-        set_host(id, name)
-        rfo.kv_set("coop:host_name", host_name)
-        rfo.log(string.format("[StoryCoop] Story Leader active: %s", host_name))
-    else
-        elect_host_if_needed()
+    local r = rank(id, name)
+    elect_host_if_needed()
+    if host_id ~= id and r < rank(host_id, host_name) then
+        lead(id, name)
     end
-end)
+end
 
-rfo.on_leave(function(id, name)
+local function leave_story(id)
     online_names[id] = nil
     if host_id == id then
         set_host(nil)
         elect_host_if_needed()
         send_state_to_all()
     end
+end
+
+local function plays_story(id)
+    return _G._rfo_mode_of == nil or _G._rfo_mode_of(id) == "story"
+end
+
+rfo.on_join(function(id, name)
+    if plays_story(id) then
+        join_story(id, name)
+    end
 end)
 
-rfo.on_net("coop:client_ready", function(id, name, _payload)
-    online_names[id] = name
-    if (host_name ~= "" and same_name(name, host_name)) or (rfo.get_role(id) == "admin" and (not host_id or rfo.get_role(host_id) ~= "admin")) then
-        set_host(id, name)
-        rfo.kv_set("coop:host_name", host_name)
-    else
-        elect_host_if_needed()
+rfo.on_leave(function(id, _name)
+    leave_story(id)
+end)
+
+if _G._rfo_mode_hooks then
+    _G._rfo_mode_hooks[#_G._rfo_mode_hooks + 1] = function(id, name, mode)
+        if mode == "story" then
+            join_story(id, name)
+            send_state_to_all()
+        else
+            leave_story(id)
+        end
     end
-    send_state_to_all()
+end
+
+rfo.on_net("coop:client_ready", function(id, name, _payload)
+    if plays_story(id) then
+        join_story(id, name)
+        send_state_to_all()
+    end
 end)
 
 -- Host -> Server periodic delta sync of active story nodes, HUD objective, waypoint, and clock/weather
 rfo.on_net("coop:host_sync", function(id, name, payload)
+    if not plays_story(id) then
+        return
+    end
     online_names[id] = name
     if host_id ~= id then
         if rfo.get_role(id) == "admin" and (not host_id or not online_names[host_id]) then
-            set_host(id, name)
-            rfo.kv_set("coop:host_name", host_name)
+            lead(id, name)
         else
             return
         end
@@ -233,7 +278,7 @@ rfo.on_net("coop:host_sync", function(id, name, payload)
     local new_obj   = p[2] or ""
     local new_hour  = tonumber(p[3]) or state.hour
     local new_min   = tonumber(p[4]) or state.minute
-    local new_weath = tonumber(p[5]) or state.weather
+    local new_weath = weather_hash(p[5] or "") or state.weather
     local new_hwp   = tonumber(p[6]) or 0
     local new_wpx   = tonumber(p[7]) or 0.0
     local new_wpy   = tonumber(p[8]) or 0.0
@@ -257,7 +302,7 @@ rfo.on_net("coop:host_sync", function(id, name, payload)
     state.objective = clip(new_obj, 200)
     state.hour = math.max(0, math.min(23, math.floor(new_hour)))
     state.minute = math.max(0, math.min(59, math.floor(new_min)))
-    state.weather = math.floor(new_weath)
+    state.weather = new_weath
     state.has_wp = (new_hwp == 1) and 1 or 0
     state.wp_x = new_wpx
     state.wp_y = new_wpy
@@ -308,10 +353,13 @@ end)
 
 -- Guest F6 hotkey -> sync this guest to Leader's active mission node & position
 rfo.on_net("coop:guest_request_sync", function(id, name, _payload)
+    if not plays_story(id) then
+        return
+    end
     online_names[id] = name
     elect_host_if_needed()
     if host_id == id then
-        rfo.emit_client(id, "coop:toast", "أنت قائد القصة الحالي — يتم بث مهامك وتقدمك لأصدقائك تلقائياً")
+        rfo.emit_client(id, "coop:toast", "أنت قائد القصة\nمهامك وتقدمك توصل لأصدقائك لحالها")
         return
     end
 
@@ -342,9 +390,13 @@ rfo.on_net("coop:claim_or_sync_party", function(id, name, _payload)
         rfo.emit_client(id, "coop:toast", "مزامنة الفريق مخصصة للمشرف فقط")
         return
     end
+    if not plays_story(id) then
+        rfo.emit_client(id, "coop:toast", "ادخل طور القصة أول، ثم اجمع الفريق")
+        return
+    end
     online_names[id] = name
     set_host(id, name)
-    rfo.kv_set("coop:host_name", host_name)
+    save_leader(name)
 
     local hx, hy, hz = state.host_x, state.host_y, state.host_z
     local hp = rfo.get_player(id)
@@ -376,7 +428,7 @@ rfo.on_net("coop:claim_or_sync_party", function(id, name, _payload)
         "[StoryCoop] Admin '%s' claimed Story Leader & synced %d party member(s) (node=%s)",
         name, count, state.primary_node
     ))
-    rfo.emit_client(id, "coop:toast", string.format("تم تعيينك قائد القصة ومزامنة المهمة مع %d من أصدقائك", count))
+    rfo.emit_client(id, "coop:toast", string.format("صرت قائد القصة\nالمهمة وصلت لـ %d من أصدقائك", count))
 end)
 
 -- Shared Mission Reward: Any money earned from Story Missions / Objectives is granted to ALL connected players!
@@ -410,7 +462,6 @@ local function limit_reward(cash, bank)
 end
 
 rfo.on_net("coop:mission_reward", function(id, name, payload)
-    online_names[id] = name
     if id ~= host_id then
         return
     end
@@ -457,7 +508,7 @@ rfo.on_net("coop:mission_reward", function(id, name, payload)
         rfo.emit_client(
             id,
             "coop:toast",
-            string.format("تم توزيع مكافأة المهمة (+$%d كاش / +$%d بنك) على جميع اللاعبين!", earned_cash, earned_bank)
+            string.format("مكافأة المهمة وصلت للكل\nكاش: $%d • بنك: $%d", earned_cash, earned_bank)
         )
     end
 end)

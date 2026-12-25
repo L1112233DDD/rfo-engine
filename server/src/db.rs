@@ -1,6 +1,7 @@
 use crate::admin::constant_time_eq;
 use crate::kv::SaveError;
-use anyhow::Result;
+use anyhow::{Context, Result};
+use rfo_shared::hub::Message;
 use serde::Serialize;
 use sqlx::mysql::MySqlPoolOptions;
 use sqlx::{MySqlPool, Row};
@@ -13,6 +14,8 @@ use uuid::Uuid;
 const DB_UNAVAILABLE: &str = "تعذر التحقق من قاعدة البيانات — حاول مجدداً بعد قليل";
 const ADMIN_PROTECTED: &str = "هذا الاسم الإداري محمي ومربوط بجهاز صاحبه الأصلي";
 const NAME_TAKEN: &str = "اسم اللاعب محجوز ومربوط بجهاز آخر — اختر اسماً آخر في إعدادات اللانشر";
+const TOO_MANY: &str = "محاولات كثيرة — حاول مجدداً بعد قليل";
+const NO_ACCOUNT: &str = "ما فيه حساب بهذا الاسم";
 
 #[derive(Clone)]
 pub struct Database {
@@ -41,7 +44,8 @@ fn parse_owner_claims(raw: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Decides a login against an existing row. `Ok(true)` means: bind `client_tok` to the row.
+/// Decides a login against an existing row. `Ok(true)` means: bind `client_tok` to the row. The owner's claim is the
+/// way back in, whoever took the name: it gets in and becomes what the name is bound to, in place of a password too.
 fn decide_auth(
     role: &str,
     db_tok: &str,
@@ -49,7 +53,7 @@ fn decide_auth(
     client_tok: &str,
     ip: &str,
     owner_claim: bool,
-) -> std::result::Result<bool, &'static str> {
+) -> std::result::Result<bool, Denied> {
     if owner_claim {
         return Ok(db_tok != client_tok);
     }
@@ -62,12 +66,43 @@ fn decide_auth(
         if !client_tok.is_empty() && last_ip == ip && !last_ip.is_empty() && last_ip != "0.0.0.0" {
             return Ok(true);
         }
-        return Err(ADMIN_PROTECTED);
+        return Err(Denied::AdminProtected);
     }
     if !client_tok.is_empty() && constant_time_eq(db_tok.as_bytes(), client_tok.as_bytes()) {
         Ok(false)
     } else {
-        Err(NAME_TAKEN)
+        Err(Denied::NameTaken)
+    }
+}
+
+/// Why a name and a token do not get in, by the game or by the launcher.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Denied {
+    Unavailable,
+    /// Nobody has this name, and it was not to be taken.
+    NoAccount,
+    /// The name is bound to another token.
+    NameTaken,
+    /// A name with a role, bound to nobody yet.
+    AdminProtected,
+    TooMany,
+}
+
+impl Denied {
+    /// The token was compared and is not the right one.
+    pub fn is_wrong_token(self) -> bool {
+        matches!(self, Denied::NameTaken | Denied::AdminProtected)
+    }
+
+    /// What the player reads in the game.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Denied::Unavailable => DB_UNAVAILABLE,
+            Denied::NoAccount => NO_ACCOUNT,
+            Denied::NameTaken => NAME_TAKEN,
+            Denied::AdminProtected => ADMIN_PROTECTED,
+            Denied::TooMany => TOO_MANY,
+        }
     }
 }
 
@@ -107,7 +142,19 @@ pub struct DbStats {
 }
 
 impl Database {
-    pub async fn connect_from_env() -> Self {
+    #[cfg(test)]
+    pub fn for_tests() -> Self {
+        Self { pool: None, configured: false, kv_loaded: Default::default(), owner_claims: Default::default() }
+    }
+
+    /// `claims` as in `RFO_ADMIN_CLAIM`.
+    #[cfg(test)]
+    pub fn owned_by(claims: &str) -> Self {
+        Self { owner_claims: Arc::new(parse_owner_claims(claims)), ..Self::for_tests() }
+    }
+
+    /// `load_kv` is what first talks to the database.
+    pub fn from_env() -> Self {
         let owner_claims = Arc::new(parse_owner_claims(
             &std::env::var("RFO_ADMIN_CLAIM").unwrap_or_default(),
         ));
@@ -132,16 +179,15 @@ impl Database {
             .acquire_timeout(Duration::from_secs(5))
             .connect_lazy(&url)
         {
-            Ok(pool) => {
-                match init_schema(&pool).await {
-                    Ok(()) => info!("Connected to MariaDB and verified schema"),
-                    Err(e) => warn!("MariaDB schema init failed: {e:#}; logins are refused until the database answers"),
-                }
-                db.pool = Some(pool);
-            }
+            Ok(pool) => db.pool = Some(pool),
             Err(e) => warn!("Invalid RFO_DB_URL: {e:#}; all logins will be refused"),
         }
         db
+    }
+
+    /// Names and messages are kept in a database, whether or not it answers right now.
+    pub fn is_configured(&self) -> bool {
+        self.configured
     }
 
     pub fn is_connected(&self) -> bool {
@@ -222,12 +268,13 @@ impl Database {
             .unwrap_or_else(|| "player".into())
     }
 
+    /// `Hub::authenticate` limits how often this may be tried.
     pub async fn authenticate(
         &self,
         name: &str,
         client_token: &str,
         ip: &str,
-    ) -> std::result::Result<AuthedPlayer, String> {
+    ) -> std::result::Result<AuthedPlayer, Denied> {
         if !self.configured {
             let token = clean_token(client_token);
             let owner = self.owner_claims.iter().any(|(n, t)| n == name && *t == token);
@@ -235,11 +282,11 @@ impl Database {
             return Ok(AuthedPlayer { name: name.into(), role: role.into() });
         }
         let Some(pool) = self.pool.as_ref().filter(|_| self.kv_loaded()) else {
-            return Err(DB_UNAVAILABLE.into());
+            return Err(Denied::Unavailable);
         };
         let fail = |e: sqlx::Error| {
             warn!("MariaDB auth error: {e}");
-            DB_UNAVAILABLE.to_string()
+            Denied::Unavailable
         };
         let clean_tok = clean_token(client_token);
         let select = || {
@@ -261,7 +308,7 @@ impl Database {
                 .await
                 .map_err(fail)?;
                 // Read back: another spelling of the same name may have been inserted first.
-                select().await.map_err(fail)?.ok_or(DB_UNAVAILABLE)?
+                select().await.map_err(fail)?.ok_or(Denied::Unavailable)?
             }
         };
 
@@ -274,6 +321,9 @@ impl Database {
             n.eq_ignore_ascii_case(name) && constant_time_eq(t.as_bytes(), clean_tok.as_bytes())
         });
         if decide_auth(&role, &db_tok, &last_ip, &clean_tok, ip, owner_claim)? {
+            if owner_claim && !db_tok.is_empty() {
+                warn!("{stored_name} came with the token of RFO_ADMIN_CLAIM, which replaces the token or password the name had");
+            }
             // Without an owner claim only an unbound row may be written.
             let res = sqlx::query("UPDATE players SET auth_token = ? WHERE name = ? AND (auth_token = '' OR ?)")
                 .bind(&clean_tok)
@@ -283,10 +333,67 @@ impl Database {
                 .await
                 .map_err(fail)?;
             if res.rows_affected() == 0 && role != "player" {
-                return Err(ADMIN_PROTECTED.into());
+                return Err(Denied::AdminProtected);
             }
         }
         Ok(AuthedPlayer { name: stored_name, role })
+    }
+
+    /// The spelling the name is stored under.
+    pub async fn stored_name(&self, name: &str) -> Result<Option<String>> {
+        let pool = self.pool.as_ref().ok_or_else(|| anyhow::anyhow!("no database"))?;
+        let row = sqlx::query("SELECT name FROM players WHERE name = ? LIMIT 1").bind(name).fetch_optional(pool).await?;
+        Ok(row.map(|r| r.try_get("name")).transpose()?)
+    }
+
+    /// Whether `old` was the token of this name.
+    pub async fn change_token(&self, name: &str, old: &str, new: &str) -> Result<bool> {
+        let pool = self.pool.as_ref().ok_or_else(|| anyhow::anyhow!("no database"))?;
+        let res = sqlx::query("UPDATE players SET auth_token = ? WHERE name = ? AND auth_token = ? AND auth_token != ''")
+            .bind(clean_token(new))
+            .bind(name)
+            .bind(clean_token(old))
+            .execute(pool)
+            .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    /// The newest messages, oldest first. Nothing without a database.
+    pub async fn recent_messages(&self, count: u32) -> Result<Vec<Message>> {
+        if !self.configured {
+            return Ok(Vec::new());
+        }
+        let pool = self.pool.as_ref().ok_or_else(|| anyhow::anyhow!("no database"))?;
+        let rows = sqlx::query("SELECT id, sender, recipient, body, sent_at FROM launcher_messages ORDER BY id DESC LIMIT ?")
+            .bind(count)
+            .fetch_all(pool)
+            .await?;
+        rows.iter()
+            .rev()
+            .map(|r| {
+                let to: String = r.try_get("recipient")?;
+                Ok(Message {
+                    id: r.try_get::<i64, _>("id")? as u64,
+                    from: r.try_get("sender")?,
+                    to: (!to.is_empty()).then_some(to),
+                    text: r.try_get("body")?,
+                    at: r.try_get::<i64, _>("sent_at")? as u64,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn save_message(&self, m: &Message) -> Result<()> {
+        let Some(pool) = &self.pool else { return Ok(()) };
+        sqlx::query("INSERT INTO launcher_messages (id, sender, recipient, body, sent_at) VALUES (?, ?, ?, ?, ?)")
+            .bind(m.id as i64)
+            .bind(&m.from)
+            .bind(m.to.as_deref().unwrap_or(""))
+            .bind(&m.text)
+            .bind(m.at as i64)
+            .execute(pool)
+            .await?;
+        Ok(())
     }
 
     pub async fn set_player_role(&self, name: &str, role: &str) -> Result<()> {
@@ -402,24 +509,19 @@ impl Database {
         self.kv_loaded.load(Ordering::Acquire)
     }
 
-    /// Call once the rows from `load_all_kv` are installed: opens logins and kv writes.
+    /// Call once the rows from `load_kv` are installed: opens logins and kv writes.
     pub fn mark_kv_loaded(&self) {
         self.kv_loaded.store(true, Ordering::Release);
     }
 
-    /// Also creates the schema when the database was down at startup.
-    pub async fn retry_load_kv(&self) -> Result<Vec<(String, String)>> {
-        if let Some(pool) = &self.pool {
-            tokio::time::timeout(DB_CALL_TIMEOUT, init_schema(pool)).await??;
-        }
-        self.load_all_kv().await
-    }
-
-    pub async fn load_all_kv(&self) -> Result<Vec<(String, String)>> {
+    /// Creates what is missing in the schema, then reads the saved values: once this worked, every table is there.
+    pub async fn load_kv(&self) -> Result<Vec<(String, String)>> {
         let Some(pool) = &self.pool else {
             anyhow::ensure!(!self.configured, "RFO_DB_URL is invalid");
             return Ok(Vec::new());
         };
+        tokio::time::timeout(DB_CALL_TIMEOUT, init_schema(pool)).await.context("schema init timed out")?.context("schema init")?;
+        info!("Connected to MariaDB and verified schema");
         let rows = tokio::time::timeout(DB_CALL_TIMEOUT, sqlx::query("SELECT k, v FROM kv_store").fetch_all(pool)).await??;
         // Never skip a row: new state would replace a value this process has not seen.
         let text = |r: &sqlx::mysql::MySqlRow, col: &str| -> Result<String> {
@@ -518,6 +620,18 @@ async fn init_schema(pool: &MySqlPool) -> Result<()> {
     .execute(pool)
     .await?;
 
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS launcher_messages (
+            id BIGINT PRIMARY KEY,
+            sender VARCHAR(64) NOT NULL,
+            recipient VARCHAR(64) NOT NULL DEFAULT '',
+            body VARCHAR(512) NOT NULL,
+            sent_at BIGINT NOT NULL
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
+    )
+    .execute(pool)
+    .await?;
+
     for ddl in [
         "CREATE INDEX IF NOT EXISTS idx_bans_name_active ON bans (player_name, active)",
         "CREATE INDEX IF NOT EXISTS idx_bans_ip_active ON bans (ip_addr, active)",
@@ -578,7 +692,7 @@ mod tests {
             };
             assert!(db.is_banned("a", "1.2.3.4").await.is_err());
             assert!(db.authenticate("a", "t", "1.2.3.4").await.is_err());
-            assert!(db.load_all_kv().await.is_err());
+            assert!(db.load_kv().await.is_err());
             assert!(!db.kv_loaded());
             db.mark_kv_loaded();
             assert!(db.authenticate("a", "t", "1.2.3.4").await.is_err());

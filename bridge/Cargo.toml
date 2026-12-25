@@ -13,17 +13,26 @@ serde_json.workspace = true
 toml.workspace = true
 uuid.workspace = true
 rfo-shared = { path = "../shared" }
+rfo-nui = { path = "../nui" }
+base64 = "0.22"
 mlua = { version = "0.10", features = ["lua54", "vendored", "send"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
     "Win32_System_SystemServices",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
     "Win32_System_Threading",
     "Win32_System_Console",
     "Win32_System_Diagnostics_Debug",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging"
 ] }
+
+# The menus are measured with the fonts of Windows.
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.58", features = ["Win32_Graphics_Gdi"] }

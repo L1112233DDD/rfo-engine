@@ -36,12 +36,21 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// What the player is told. Without any text the game could not tell a kick from a lost connection.
+fn stated(reason: &str, otherwise: &str) -> String {
+    let reason = reason.trim();
+    if reason.is_empty() { otherwise.into() } else { reason.chars().take(200).collect() }
+}
+
 #[derive(Clone, Serialize)]
 pub struct AdminPlayer {
     pub id: Uuid,
     pub name: String,
     pub ip: String,
     pub role: String,
+    /// What the game joined with. Not for the control panel.
+    #[serde(skip)]
+    pub token: String,
     pub state: PlayerState,
 }
 
@@ -57,6 +66,7 @@ pub struct AdminState {
     pub lua_logs: SyncLogQueue,
     pub kv_store: SyncKvStore,
     pub direct_txs: DirectSenderMap,
+    pub hub: crate::hub::Hub,
     pub kicked: Arc<Mutex<HashMap<Uuid, String>>>,
     pub teleport_grace: Arc< std::sync::Mutex<HashMap<Uuid, u64>> >,
     pub logs: Arc<Mutex<VecDeque<String>>>,
@@ -67,9 +77,55 @@ pub struct AdminState {
 }
 
 impl AdminState {
+    /// No database, no resources.
+    #[cfg(test)]
+    pub fn for_tests() -> Self {
+        let (tx, _) = broadcast::channel(16);
+        let direct_txs = DirectSenderMap::default();
+        let lua = LuaRuntime::load_from_dir(
+            Path::new("no-resources-here"),
+            tx.clone(),
+            direct_txs.clone(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+        Self {
+            db: Database::for_tests(),
+            lua,
+            tx,
+            player_count: Default::default(),
+            online: Default::default(),
+            role_cache: Default::default(),
+            sync_players: Default::default(),
+            lua_logs: Default::default(),
+            kv_store: Default::default(),
+            direct_txs,
+            hub: Default::default(),
+            kicked: Default::default(),
+            teleport_grace: Default::default(),
+            logs: Default::default(),
+            tokens: Default::default(),
+            login_attempts: Default::default(),
+            admin_pass: String::new(),
+            started_at: Instant::now(),
+        }
+    }
+
     pub fn grant_teleport_grace(&self, id: Uuid, duration_ms: u64) {
         if let Ok(mut g) = self.teleport_grace.lock() {
             g.insert(id, rfo_shared::now_ms().saturating_add(duration_ms));
+        }
+    }
+
+    /// An event for the scripts of one player's game.
+    pub fn send_event(&self, id: Uuid, event: &str, payload: String) {
+        let Ok(bytes) = encode(&ServerMsg::LuaEvent { event: event.into(), payload }) else { return };
+        if let Some(tx) = self.direct_txs.lock().ok().and_then(|direct| direct.get(&id).cloned()) {
+            let _ = tx.send(bytes);
         }
     }
 
@@ -163,7 +219,8 @@ impl AdminState {
     pub async fn kick_by_id(&self, id: Uuid, reason: &str) -> bool {
         let exists = self.online.lock().await.contains_key(&id);
         if exists {
-            self.kicked.lock().await.insert(id, reason.to_string());
+            let reason = stated(reason, "Kicked by admin");
+            self.kicked.lock().await.insert(id, reason.clone());
             self.push_log(format!("[txAdmin] Kicked {id}: {reason}")).await;
         }
         exists
@@ -172,13 +229,20 @@ impl AdminState {
     pub async fn ban_by_id(&self, id: Uuid, reason: &str) -> anyhow::Result<bool> {
         let target = self.online.lock().await.get(&id).cloned();
         if let Some(p) = target {
-            self.db.add_ban(&p.name, &p.ip, reason).await?;
-            self.kicked.lock().await.insert(id, format!("Banned: {reason}"));
-            self.push_log(format!("[txAdmin] Banned {} ({}): {reason}", p.name, p.ip)).await;
+            let reason = stated(reason, "Banned by admin");
+            self.db.add_ban(&p.name, &p.ip, &reason).await?;
+            self.shut_out(&p, &reason).await;
             Ok(true)
         } else {
             Ok(false)
         }
+    }
+
+    /// Ends what a player who was just banned still has open: the game and the launcher.
+    async fn shut_out(&self, p: &AdminPlayer, reason: &str) {
+        self.kicked.lock().await.insert(p.id, format!("Banned: {reason}"));
+        self.hub.end_sessions(&p.name, &p.ip).await;
+        self.push_log(format!("[txAdmin] Banned {} ({}): {reason}", p.name, p.ip)).await;
     }
 
     pub async fn set_role(&self, name: &str, role: &str) -> anyhow::Result<()> {
@@ -240,7 +304,7 @@ impl AdminState {
             .await;
         if ok && revives {
             // Otherwise the pending downed timer still teleports the player to the death point.
-            self.lua.on_admin_revive(&id.to_string());
+            self.lua.on_admin_revive(&id.to_string(), kind);
         }
         if ok {
             self.push_log(format!("[txAdmin] Action {kind} ({label}) -> {id}")).await;
@@ -275,5 +339,63 @@ impl AdminState {
         );
         self.push_log(format!("[txAdmin] Reloaded Lua 5.4 resources: {:?}", scripts)).await;
         scripts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rfo_shared::hub::{Answer, Ask, Refusal};
+
+    async fn online(admin: &AdminState, name: &str, ip: IpAddr) -> AdminPlayer {
+        let id = Uuid::new_v4();
+        let state = PlayerState {
+            id,
+            name: name.into(),
+            pos: Default::default(),
+            heading: 0.0,
+            health: 100.0,
+            in_vehicle: false,
+            aiming: false,
+            last_tick: 0,
+            last_input_seq: 0,
+            ext: Default::default(),
+        };
+        let player = AdminPlayer { id, name: name.into(), ip: ip.to_string(), role: "player".into(), token: "secret".into(), state };
+        admin.online.lock().await.insert(id, player.clone());
+        player
+    }
+
+    #[tokio::test]
+    async fn a_banned_player_leaves_the_game_and_the_launcher() {
+        let admin = AdminState::for_tests();
+        let ip: IpAddr = "10.0.0.7".parse().unwrap();
+        let ali = online(&admin, "Ali", ip).await;
+        let ask = |ask: Ask| serde_json::to_vec(&ask).unwrap();
+        let sign_in = ask(Ask::SignIn { name: "Ali".into(), token: "secret".into(), create: true });
+        let Answer::Welcome { session, .. } = admin.hub.answer(&sign_in, ip, &admin).await else { panic!("not signed in") };
+        admin.shut_out(&ali, "spam").await;
+        assert_eq!(admin.kicked.lock().await.get(&ali.id).unwrap(), "Banned: spam");
+        let news = admin.hub.answer(&ask(Ask::News { session, after: 0 }), ip, &admin).await;
+        assert_eq!(news, Answer::Refused { why: Refusal::SignedOut, detail: String::new() });
+    }
+
+    #[tokio::test]
+    async fn the_control_panel_does_not_get_a_players_token() {
+        let ali = online(&AdminState::for_tests(), "Ali", "10.0.0.7".parse().unwrap()).await;
+        let shown = serde_json::to_string(&ali).unwrap();
+        assert!(shown.contains("Ali") && !shown.contains("secret"), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn a_kick_always_says_why() {
+        let admin = AdminState::for_tests();
+        let ali = online(&admin, "Ali", "10.0.0.7".parse().unwrap()).await;
+        for (reason, told) in [("", "Kicked by admin"), (" \n", "Kicked by admin"), (" spam ", "spam")] {
+            assert!(admin.kick_by_id(ali.id, reason).await);
+            assert_eq!(admin.kicked.lock().await.remove(&ali.id).unwrap(), told);
+        }
+        assert_eq!(stated(&"x".repeat(5000), "").len(), 200, "the bans table holds 256");
+        assert!(!admin.kick_by_id(Uuid::new_v4(), "x").await);
     }
 }

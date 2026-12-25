@@ -69,7 +69,7 @@ section.page{max-width:1500px;margin:0 auto;display:grid;gap:14px;padding-bottom
 .icon{width:32px;height:32px;border-radius:var(--r);display:grid;place-items:center;color:var(--dim);flex:none}
 .icon:hover{background:var(--card2);color:var(--text)}
 .icon.fav[aria-pressed=true]{color:var(--accent)}.icon.fav[aria-pressed=true] svg{fill:currentColor}
-input[type=text],textarea{background:var(--bg);border:1px solid var(--line);border-radius:var(--r);padding:9px 12px;width:100%;user-select:text}
+input[type=text],input[type=password],textarea{background:var(--bg);border:1px solid var(--line);border-radius:var(--r);padding:9px 12px;width:100%;user-select:text}
 input::placeholder{color:var(--dim)}
 input:focus,textarea:focus{outline:none;border-color:var(--accent)}
 
@@ -118,6 +118,21 @@ button.browse:hover{background:linear-gradient(110deg,var(--glow),var(--card2) 9
 .person{display:flex;align-items:center;gap:11px;min-height:40px}
 .person .icon{width:28px;height:28px}
 .cap{font-size:12px;color:var(--dim);font-weight:600}
+
+.badge2{background:var(--accent);color:#1b0d05;border-radius:9px;font:700 11.5px/18px "Segoe UI",sans-serif;min-width:18px;padding:0 5px;text-align:center}
+.tab .badge2{display:inline-block;margin-inline-start:7px;vertical-align:2px}
+.narrow{max-width:460px;width:100%;margin-inline:auto}
+.chat{display:grid;grid-template-columns:260px minmax(0,1fr);gap:14px;height:calc(100vh - 84px)}
+.chat>div{background:var(--card);border-radius:var(--r);display:flex;flex-direction:column;min-height:0}
+.chats{overflow:auto;padding:8px;gap:2px;scrollbar-width:thin;scrollbar-color:var(--line) transparent}
+.chats button{display:flex;align-items:center;gap:11px;width:100%;padding:8px 10px;border-radius:var(--r);text-align:start;border-inline-start:3px solid transparent}
+.chats button:hover{background:var(--card2)}.chats button[aria-pressed=true]{background:var(--card2);border-inline-start-color:var(--accent)}
+.talk{flex:1;min-height:0;overflow:auto;padding:16px 18px;display:flex;flex-direction:column;gap:8px;scrollbar-width:thin;scrollbar-color:var(--line) transparent}
+.talk>:first-child{margin-top:auto}
+.msg{align-self:flex-start;max-width:min(75%,560px);background:var(--card2);border-radius:var(--r);padding:7px 12px;user-select:text;overflow-wrap:anywhere}
+.msg.me{align-self:flex-end;background:var(--glow)}
+.msg small{color:var(--dim);display:flex;gap:10px;justify-content:space-between}
+.chathead{padding:14px 18px;border-bottom:1px solid var(--line)}.write{display:flex;gap:10px;padding:12px;border-top:1px solid var(--line)}
 
 .note{display:flex;gap:12px;align-items:center;padding:12px 16px;border-radius:var(--r);background:var(--card);border-inline-start:3px solid var(--good)}
 .note.warn{border-color:var(--warn)}.note.accent{border-color:var(--accent)}
@@ -169,6 +184,7 @@ pre{direction:ltr;text-align:left;background:var(--card);border-radius:var(--r);
 ::view-transition-old(root),::view-transition-new(root){animation:none;mix-blend-mode:normal}
 ::view-transition-new(root){animation:open .45s ease-out}
 #toasts{position:fixed;bottom:20px;inset-inline-end:20px;display:grid;gap:8px;z-index:9}
+body:has(#p-messages:not([hidden])) #toasts{bottom:96px}
 .toast{background:var(--card2);border-inline-start:3px solid var(--good);border-radius:var(--r);padding:10px 16px;max-width:380px;overflow-wrap:anywhere;box-shadow:0 6px 24px rgba(0,0,0,.3)}
 .toast.error{border-inline-start-color:var(--bad)}
 @media(max-width:1120px){#body.two{grid-template-columns:minmax(0,1fr) 290px}.split{grid-template-columns:1fr}.detail{position:static}.counts{display:none}.logo.huge{width:110px;height:110px;font-size:46px}}
@@ -182,6 +198,8 @@ pre{direction:ltr;text-align:left;background:var(--card);border-radius:var(--r);
     <section class="page" id="p-play" hidden></section>
     <section class="page" id="p-servers" hidden></section>
     <section class="page" id="p-host" hidden></section>
+    <section class="page" id="p-messages" hidden></section>
+    <section class="page" id="p-account" hidden></section>
     <section class="page" id="p-settings" hidden></section>
     <section class="page" id="p-log" hidden></section>
   </main>
@@ -193,7 +211,20 @@ pre{direction:ltr;text-align:left;background:var(--card);border-radius:var(--r);
 "use strict";
 const T={
 ar:{
-play:"الرئيسية",servers:"السيرفرات",host:"سيرفري",settings:"الإعدادات",log:"السجل",
+play:"الرئيسية",servers:"السيرفرات",host:"سيرفري",messages:"الرسائل",account:"الحساب",
+signIn:"تسجيل الدخول",signUp:"حساب جديد",signOut:"تسجيل الخروج",signInWhy:"ادخل بحسابك وشوف مين فاتح اللانشر وراسلهم.",
+accServer:"السيرفر",accName:"اسم اللاعب",accPass:"كلمة المرور",accPass2:"كلمة المرور مرة ثانية",accGo:"دخول",accMake:"إنشاء الحساب",
+accHave:"عندي حساب",accNone:"ما عندي حساب",accOwn:n=>`ادخل باسم ${n}`,accOwnNote:"هذا الجهاز لعب بهذا الاسم من قبل، فما يحتاج كلمة مرور.",
+accNote:"كلمة المرور ما تطلع من جهازك، وما أحد يقدر يرجعها لك إذا نسيتها.",accNoServer:"ما عندك سيرفر يدعم الحسابات. أضف عنوان السيرفر أول.",
+accIn:"مسجل دخول في",accOn:"متصل",accOff:"يحاول يتصل",accSet:"حط كلمة مرور",accChange:"تغيير كلمة المرور",accSave:"حفظ كلمة المرور",
+accSetNote:"حسابك مربوط بهذا الجهاز فقط. كلمة المرور تخليك تدخل من أي جهاز.",accChangeNote:"تغييرها يخرجك من الأجهزة الثانية.",passDiffer:"كلمتا المرور مختلفتان.",
+around:"اللانشر",aroundNow:"فاتحين اللانشر",aroundOne:"فاتح اللانشر",away:"مو متصل",aroundGame:"داخل اللعبة",nobodyAround:"ما فيه أحد غيرك الآن.",cameOn:n=>`${n} دخل اللانشر`,
+everyone:"الكل",everyoneNote:"يشوفها كل اللاعبين في السيرفر",writeTo:n=>`اكتب إلى ${n}`,writeAll:"اكتب للكل",sendIt:"إرسال",message:"مراسلة",
+noMessages:"ما فيه رسائل بعد.",signFirst:"سجل دخولك أول عشان ترسل رسائل.",youSaid:"أنت",
+trb:{no_account:"ما فيه حساب بهذا الاسم. اضغط «ما عندي حساب» وأنشئ واحد.",wrong_token:"الاسم أو كلمة المرور غير صحيحة.",name_taken:"الاسم مأخوذ. اختر اسم ثاني، أو سجل دخولك لو كان لك.",
+banned:"حسابك محظور من هذا السيرفر.",too_many:"محاولات كثيرة. انتظر شوي وحاول مرة ثانية.",unavailable:"قاعدة بيانات السيرفر ما ترد. حاول بعد شوي.",signed_out:"انقطع الاتصال. حاول مرة ثانية.",
+invalid:"تأكد من الاسم وكلمة المرور.",offline:"السيرفر ما يرد.",no_accounts_here:"هذا السيرفر قديم وما يدعم الحسابات.",bad_address:"العنوان غير صحيح.",bad_name:"اكتب اسمًا من 1 إلى 32 حرف.",
+short_password:"كلمة المرور 6 أحرف أو أكثر.",nobody_there:"ما فيه لاعب بهذا الاسم.",own_locked:"هذا الاسم صار له كلمة مرور في هذا السيرفر. اكتبها عشان تدخل."},settings:"الإعدادات",log:"السجل",
 directHint:"اكتب عنوان السيرفر أو الصق رابط الدعوة",connect:"دخول",lastServer:"آخر سيرفر",
 favorites:"المفضلة",all:"الكل",history:"السابقة",search:"ابحث بالاسم أو العنوان",sort:"الترتيب",
 byPlayers:"الأكثر لاعبين",byPing:"الأسرع اتصالًا",byName:"الاسم",byRecent:"الأحدث دخولًا",
@@ -213,7 +244,9 @@ noBridge:"ملف rfo_bridge.dll غير موجود بجانب اللانشر. ن�
 joining:"جاري الدخول",s_server:"فحص السيرفر",s_files:"تجهيز الملفات",s_game:"تشغيل اللعبة",s_connect:"الاتصال بالسيرفر",
 pressPlay:"اللعبة تشتغل لحالها. لو ما بدأت، اضغط Play في نافذة VODKA",waitGame:"ينتظر اللعبة تكمل التحميل",
 slow:"أخذ وقت أطول من المعتاد. لو اللعبة وصلت للعالم وما اتصلت، انسخ تقرير المشكلة من الإعدادات.",
-cancel:"إلغاء",close:"إغلاق",retry:"إعادة المحاولة",
+cancel:"إلغاء",close:"إغلاق",retry:"إعادة المحاولة",accHere:"استخدم حسابي هنا",accSure:"متأكد، كمل",
+accSame:["السيرفر نفسه بعنوان ثاني","لو متأكد إنه نفس السيرفر، كمل. لو مو متأكد، لا تكمل: صاحبه يقدر يدخل بحسابك في السيرفر الثاني لو كان بنفس الاسم وكلمة المرور. العنوان اللي نعرفه له:"],
+accNew:["السيرفر تغير من يوم سجلت دخولك","هذا يصير لو صاحبه أعاد تشغيله أو ركبه من جديد. لو تثق فيه، كمل. لو مو متأكد، لا تكمل: صاحبه يقدر يدخل بحسابك في سيرفر ثاني لو كان بنفس الاسم وكلمة المرور."],playAs:n=>`العب باسم ${n}`,
 inGame:n=>`أنت داخل ${n}`,lost:"انقطع الاتصال، واللعبة تحاول ترجع",
 linkTitle:"دعوة لسيرفر",linkAsk:"وصلتك دعوة لهذا السيرفر. تدخل؟",later:"ليس الآن",
 hostIntro:"شغّل سيرفر على جهازك والعب مع أصدقائك. يتوقف مع إغلاق اللانشر.",port:"المنفذ",start:"تشغيل السيرفر",stop:"إيقاف السيرفر",
@@ -225,16 +258,18 @@ firstServer:"ما عندك سيرفرات محفوظة. اكتب العنوان 
 friends:"الأصدقاء",nowOn:"داخل السيرفرات",friendHint:"اسم صديقك في السيرفر",fIn:"يلعبون الآن",fOut:"غير موجودين",notSeen:"مو داخل سيرفراتك",unfriend:"إزالة الصديق",you:"أنت",
 noFriends:"أضف صديقك باسمه، ويظهر هنا لما يدخل واحد من سيرفراتك.",muteServers:"عندك سيرفر قديم ما يرسل أسماء اللاعبين، فما يظهرون هنا.",
 status:"الحالة",stoppedShort:"متوقف",upReady:"فيه إصدار جديد",dark:"الوضع الداكن",light:"الوضع الفاتح",wMin:"تصغير",wMax:"تكبير",wBack:"استعادة",
-player:"اللاعب",playerName:"اسمك في السيرفر",playerNote:"السيرفر يربط الاسم بهذا الجهاز. تغييره يعني حساب جديد في السيرفر.",
+player:"اللاعب",playerName:"اسمك في السيرفر",playerSigned:n=>`في السيرفر اللي مسجل دخولك فيه، تلعب باسم حسابك ${n}.`,playerNote:"السيرفر يربط الاسم بهذا الجهاز. تغييره يعني حساب جديد في السيرفر.",
 language:"اللغة",launcher:"اللانشر",autoUpdate:"تنزيل التحديثات تلقائيًا",minimize:"تصغير اللانشر بعد الدخول",
-links:"فتح روابط الدعوة rfo://‎ بهذا اللانشر",inTheGame:"داخل اللعبة",ambient:"إيقاف المارة والزحمة العشوائية عشان يشوف الكل نفس الشارع",
+links:"فتح روابط الدعوة rfo://‎ بهذا اللانشر",inTheGame:"داخل اللعبة",
 clothes:"مزامنة الملابس",restartGame:"تعمل من الدخول القادم",folder:"مجلد اللعبة",change:"تغيير",notFound:"غير موجود",
 trouble:"حل المشاكل",openLogs:"مجلد السجلات",openMods:"مجلد المودات",openConfig:"مجلد الإعدادات",copyReport:"نسخ تقرير المشكلة",
 reportNote:"التقرير يخفي اسمك وعناوين السيرفرات.",resetCfg:"إرجاع الإعدادات",resetAsk:"اضغط مرة ثانية للتأكيد",
 advanced:"خيارات التشغيل بدون VODKA",gameExe:"ملف اللعبة",engineExe:"ملف المحرك",extraDlls:"ملفات DLL إضافية، كل ملف في سطر",
 autoInject:"تركيب الجسر تلقائيًا",min:"د",hour:"س",day:"ي",
 toast:{saved:"تم الحفظ",save_failed:"تعذر الحفظ",bad_address:"العنوان غير صحيح",bad_name:"اكتب اسمًا صحيحًا",reset_done:"رجعت الإعدادات، واسمك وحسابك محفوظان",
-no_folder:"المجلد غير موجود",bad_folder:"ما لقيت اللعبة في هذا المجلد",restart_failed:"تعذرت إعادة التشغيل",
+no_folder:"المجلد غير موجود",password_set:"انحفظت كلمة المرور",close_game_first:"أغلق اللعبة أول، بعدها غيّر كلمة المرور",short_password:"كلمة المرور 6 أحرف أو أكثر",
+offline:"السيرفر ما يرد",signed_out:"انقطع الاتصال، حاول مرة ثانية",too_many:"أنت ترسل بسرعة. انتظر شوي",nobody_there:"ما فيه لاعب بهذا الاسم",unavailable:"قاعدة بيانات السيرفر ما ترد",
+wrong_token:"تغيرت كلمة المرور من جهاز ثاني. سجل دخولك من جديد",invalid:"الرسالة فارغة أو طويلة",bad_folder:"ما لقيت اللعبة في هذا المجلد",restart_failed:"تعذرت إعادة التشغيل",
 host_ended:"توقف السيرفر من نفسه. التفاصيل في السجل.",host_failed:"تعذر تشغيل السيرفر"},
 err:{E01:["السيرفر ما يرد","تأكد من العنوان، أو اسأل صاحب السيرفر إذا كان شغال."],
 E02:["إصدارك ما يطابق السيرفر","حدّث اللانشر. لو عندك آخر إصدار، فالسيرفر هو اللي يحتاج تحديث."],
@@ -247,9 +282,26 @@ E08:["اللعبة شغالة الآن","أغلقها أولًا. الدخول �
 E09:["نافذة VODKA أُغلقت","حاول مرة ثانية واضغط Play داخل VODKA."],
 E10:["السيرفر رفض دخولك","السبب من السيرفر:"],
 E11:["اللعبة أُغلقت قبل الاتصال","لو تكررت، انسخ تقرير المشكلة من الإعدادات."],
-E12:["نافذة VODKA مفتوحة","أغلقها وحاول مرة ثانية. اللانشر يشغّل اللعبة بنفسه."]}},
+E12:["نافذة VODKA مفتوحة","أغلقها وحاول مرة ثانية. اللانشر يشغّل اللعبة بنفسه."],
+E13:["السيرفر أخرجك","السبب من السيرفر:"],
+E14:["حسابك في هذا السيرفر بعنوان ثاني","لو متأكد إنه نفس السيرفر، استخدم حسابك هنا. لو مو متأكد، العب باسم هذا الجهاز. العنوان اللي سجلت دخولك فيه:"],
+E15:["اسمك له كلمة مرور في هذا السيرفر","سجل دخولك بكلمة المرور أول، وبعدها ادخل السيرفر."],
+E15b:["اسمك له كلمة مرور في هذا السيرفر","أنت مسجل دخول في سيرفر ثاني. سجل خروجك منه أول، وبعدها سجل دخولك هنا بكلمة المرور."]}},
 en:{
-play:"Home",servers:"Servers",host:"My server",settings:"Settings",log:"Log",
+play:"Home",servers:"Servers",host:"My server",messages:"Messages",account:"Account",
+signIn:"Sign in",signUp:"New account",signOut:"Sign out",signInWhy:"Sign in to see who has the launcher open and to message them.",
+accServer:"Server",accName:"Player name",accPass:"Password",accPass2:"Password again",accGo:"Sign in",accMake:"Create account",
+accHave:"I have an account",accNone:"I have no account",accOwn:n=>`Sign in as ${n}`,accOwnNote:"This computer has played under this name, so it needs no password.",
+accNote:"Your password never leaves this computer. Nobody can recover it if you forget it.",accNoServer:"None of your servers has accounts. Add your server's address first.",
+accIn:"Signed in to",accOn:"Connected",accOff:"Trying to connect",accSet:"Set a password",accChange:"Change password",accSave:"Save password",
+accSetNote:"Your account is tied to this computer. A password lets you sign in on any computer.",accChangeNote:"Changing it signs you out on your other computers.",passDiffer:"The two passwords differ.",
+around:"Launcher",aroundNow:"Launcher open",aroundOne:"Launcher open",away:"Offline",aroundGame:"In the game",nobodyAround:"Nobody but you right now.",cameOn:n=>`${n} opened the launcher`,
+everyone:"Everyone",everyoneNote:"All players of the server see these",writeTo:n=>`Write to ${n}`,writeAll:"Write to everyone",sendIt:"Send",message:"Message",
+noMessages:"No messages yet.",signFirst:"Sign in first to send messages.",youSaid:"You",
+trb:{no_account:"No account has this name. Press \"I have no account\" to create one.",wrong_token:"The name or the password is wrong.",name_taken:"The name is taken. Choose another, or sign in if it is yours.",
+banned:"Your account is banned from this server.",too_many:"Too many tries. Wait a little and try again.",unavailable:"The server's database does not answer. Try again later.",signed_out:"The connection was lost. Try again.",
+invalid:"Check the name and the password.",offline:"The server does not answer.",no_accounts_here:"This server is old and has no accounts.",bad_address:"The address is not valid.",bad_name:"Type a name of 1 to 32 characters.",
+short_password:"The password needs 6 characters or more.",nobody_there:"There is no player by that name.",own_locked:"This name has a password on this server by now. Type it to sign in."},settings:"Settings",log:"Log",
 directHint:"Type a server address or paste an invite link",connect:"Connect",lastServer:"Last server",
 favorites:"Favourites",all:"All",history:"History",search:"Search by name or address",sort:"Sort",
 byPlayers:"Most players",byPing:"Lowest ping",byName:"Name",byRecent:"Recently joined",
@@ -269,7 +321,9 @@ noBridge:"rfo_bridge.dll is missing next to the launcher. Download the full pack
 joining:"Joining",s_server:"Check the server",s_files:"Prepare files",s_game:"Start the game",s_connect:"Connect to the server",
 pressPlay:"The game starts by itself. If it does not, press Play in the VODKA window",waitGame:"Waiting for the game to finish loading",
 slow:"This is taking longer than usual. If the game reached the world without connecting, copy the problem report from Settings.",
-cancel:"Cancel",close:"Close",retry:"Try again",
+cancel:"Cancel",close:"Close",retry:"Try again",accHere:"Use my account here",accSure:"I am sure, continue",
+accSame:["The same server at another address","If you are sure this is the same server, continue. If not, do not: its owner could open your account on the other server, if it has the same name and password. The address we know it by:"],
+accNew:["The server has changed since you signed in","This happens when its owner restarts it or sets it up again. If you trust it, continue. If you are not sure, do not: its owner could open your account on another server, if it has the same name and password."],playAs:n=>`Play as ${n}`,
 inGame:n=>`You are in ${n}`,lost:"Connection lost. The game is reconnecting.",
 linkTitle:"Server invite",linkAsk:"You were invited to this server. Join?",later:"Not now",
 hostIntro:"Run a server on this computer and play with friends. It stops when the launcher closes.",port:"Port",start:"Start server",stop:"Stop server",
@@ -281,16 +335,18 @@ firstServer:"You have no saved servers. Type an address or paste an invite link.
 friends:"Friends",nowOn:"Playing now",friendHint:"Your friend's name on the server",fIn:"In game",fOut:"Not around",notSeen:"Not on your servers",unfriend:"Remove friend",you:"You",
 noFriends:"Add a friend by name. They show up here when they join one of your servers.",muteServers:"One of your servers is older and does not send player names, so its players are not shown.",
 status:"Status",stoppedShort:"Stopped",upReady:"New version",dark:"Dark theme",light:"Light theme",wMin:"Minimise",wMax:"Maximise",wBack:"Restore",
-player:"Player",playerName:"Your name on servers",playerNote:"Servers tie the name to this computer. Changing it means a new account there.",
+player:"Player",playerName:"Your name on servers",playerSigned:n=>`On the server you are signed in to, you play as ${n}.`,playerNote:"Servers tie the name to this computer. Changing it means a new account there.",
 language:"Language",launcher:"Launcher",autoUpdate:"Download updates automatically",minimize:"Minimise the launcher after joining",
-links:"Open rfo:// invite links with this launcher",inTheGame:"In the game",ambient:"Turn off random traffic and pedestrians so everyone sees the same street",
+links:"Open rfo:// invite links with this launcher",inTheGame:"In the game",
 clothes:"Sync clothing",restartGame:"Applies from the next join",folder:"Game folder",change:"Change",notFound:"Not found",
 trouble:"Troubleshooting",openLogs:"Logs folder",openMods:"Mods folder",openConfig:"Settings folder",copyReport:"Copy problem report",
 reportNote:"The report hides your name and server addresses.",resetCfg:"Reset settings",resetAsk:"Press again to confirm",
 advanced:"Start options without VODKA",gameExe:"Game program",engineExe:"Engine program",extraDlls:"Extra DLL files, one per line",
 autoInject:"Load the bridge automatically",min:"m",hour:"h",day:"d",
 toast:{saved:"Saved",save_failed:"Could not save",bad_address:"That is not a valid address",bad_name:"Enter a valid name",reset_done:"Settings reset. Your name and account were kept.",
-no_folder:"The folder does not exist",bad_folder:"The game was not found in this folder",restart_failed:"Could not restart",
+no_folder:"The folder does not exist",password_set:"Password saved",close_game_first:"Close the game first, then change the password",short_password:"The password needs 6 characters or more",
+offline:"The server does not answer",signed_out:"The connection was lost. Try again",too_many:"You are sending too fast. Wait a little",nobody_there:"There is no player by that name",unavailable:"The server's database does not answer",
+wrong_token:"The password was changed on another computer. Sign in again",invalid:"The message is empty or too long",bad_folder:"The game was not found in this folder",restart_failed:"Could not restart",
 host_ended:"The server stopped by itself. See the log.",host_failed:"Could not start the server"},
 err:{E01:["The server does not answer","Check the address, or ask the owner whether it is running."],
 E02:["Your version does not match the server","Update the launcher. If you have the latest version, the server needs the update."],
@@ -303,7 +359,11 @@ E08:["The game is already running","Close it first. Joining a server needs a fre
 E09:["The VODKA window was closed","Try again and press Play in VODKA."],
 E10:["The server refused you","The server's reason:"],
 E11:["The game closed before connecting","If it happens again, copy the problem report from Settings."],
-E12:["The VODKA window is open","Close it and try again. The launcher starts the game itself."]}}
+E12:["The VODKA window is open","Close it and try again. The launcher starts the game itself."],
+E13:["The server removed you","The server's reason:"],
+E14:["Your account is on this server at another address","If you are sure this is the same server, use your account here. If not, play under this computer's name. The address you signed in at:"],
+E15:["Your name has a password on this server","Sign in with the password first, then join the server."],
+E15b:["Your name has a password on this server","You are signed in on another server. Sign out there first, then sign in here with the password."]}}
 };
 const ICON={
 play:"M8 5v14l11-7z",heart:"M12 20s-7.5-4.6-7.5-10A4.2 4.2 0 0 1 12 7.4 4.2 4.2 0 0 1 19.5 10c0 5.4-7.5 10-7.5 10z",
@@ -312,9 +372,10 @@ people:"M9 11.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7zM2.5 19.5c0-3.5 2.9-5.5 6.5-
 sun:"M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6 7 7M17 17l1.4 1.4M18.4 5.6 17 7M7 17l-1.4 1.4",
 moon:"M19.5 14.5A8 8 0 0 1 9.5 4.5a8 8 0 1 0 10 10z",
 gear:"M4 7h9M17 7h3M4 17h3M11 17h9M15 4.5v5M9 14.5v5",
-min:"M6 12h12",max:"M6.5 6.5h11v11h-11z",back:"M6 9h9v9H6zM9 9V6h9v9h-3",x:"M6.5 6.5l11 11M17.5 6.5l-11 11"};
+mail:"M4 6.5h16v11H4zM4.5 7l7.5 6 7.5-6",min:"M6 12h12",max:"M6.5 6.5h11v11h-11z",back:"M6 9h9v9H6zM9 9V6h9v9h-3",x:"M6.5 6.5l11 11M17.5 6.5l-11 11"};
 let S=null,LOG=[];
-const V={page:"play",tab:"all",find:"",sort:"players",sel:null,direct:"",hideGame:false,reset:0,port:null,feat:null,stab:"friends",friend:"",social:true};
+const V={page:"play",tab:"all",find:"",sort:"players",sel:null,direct:"",hideGame:false,reset:0,port:null,feat:null,stab:"friends",friend:"",social:true,
+  who:"",whoName:"",draft:{},au:{make:false,addr:null,name:null,pw:"",pw2:""},npw:"",npw2:"",marked:{},lastMsg:null,around:null};
 try{V.social=localStorage.social!=="0"}catch{}
 const $=id=>document.getElementById(id);
 const t=k=>T[S?S.lang:"ar"][k];
@@ -341,8 +402,9 @@ const btn=(label,on,cls,off)=>h("button",{class:"btn "+(cls||""),onclick:on,disa
 const nameOf=s=>s.name||s.addr;
 const byAddr=a=>S.servers.find(s=>s.addr===a);
 const busy=()=>!!(S.joining&&!S.joining.failure);
-const connect=a=>{V.hideGame=false;send({cmd:"connect",addr:a})};
+const connect=(a,own)=>{V.hideGame=false;send({cmd:"connect",addr:a,own:!!own})};
 /* Redrawing must not take the focus or the half-typed text away. */
+/* Keeps the focused field as it is, except that a `data-live` one always shows what V holds. */
 function draw(box,...kids){
   const a=document.activeElement,key=a&&box.contains(a)?a.dataset.k:null;
   const keep=key&&"selectionStart"in a?[a.value,a.selectionStart,a.selectionEnd]:null;
@@ -351,7 +413,7 @@ function draw(box,...kids){
   for(const[k,y]of tops){const e=box.querySelector(`[data-scroll="${k}"]`);if(e)e.scrollTop=y}
   if(key){
     const e=box.querySelector(`[data-k="${CSS.escape(key)}"]`);
-    if(e){if(keep){e.value=keep[0];e.focus({preventScroll:true});try{e.setSelectionRange(keep[1],keep[2])}catch{}}else e.focus({preventScroll:true})}
+    if(e){if(keep){if(!e.dataset.live)e.value=keep[0];e.focus({preventScroll:true});try{e.setSelectionRange(keep[1],keep[2])}catch{}}else e.focus({preventScroll:true})}
   }
 }
 function k(e,key){e.dataset.k=key;return e}
@@ -389,11 +451,15 @@ const go=(p,more)=>{V.page=p;Object.assign(V,more);render();$("main").scrollTop=
 const people=s=>s.live.info?s.live.info.players:[];
 /* Everyone on the player's own list of servers: there is no central friend service. */
 const whereIs=n=>S.servers.find(s=>s.live.online&&people(s).some(p=>p.toLowerCase()===n.toLowerCase()));
+const low=x=>x.toLowerCase();
+const isMe=n=>low(n)===low(S.player);
+const aroundAs=n=>S.social.people.find(p=>low(p.name)===low(n));
+const write=n=>{V.who=low(n);V.whoName=n;go("messages")};
 const isFriend=n=>S.friends.some(f=>f.toLowerCase()===n.toLowerCase());
 function remember(){try{localStorage.social=V.social?"1":"0"}catch{}}
 
 function drawNav(){
-  const pages=["servers",S.host.available&&"host","log"].filter(Boolean),up=S.servers.filter(s=>s.live.online);
+  const pages=["servers","messages",S.host.available&&"host","log"].filter(Boolean),fresh=unread(),up=S.servers.filter(s=>s.live.online);
   const here=S.friends.filter(whereIs).length,light=S.prefs.theme==="light",home=V.page==="play";
   const sq=(key,label,ic,on,cls,extra)=>k(h("button",{type:"button",class:"sq "+(cls||""),"aria-label":label,title:label,onclick:on,...extra},icon(ic)),"nav-"+key);
   const friends=sq("social",t("friends"),"people",()=>{V.social=home?!V.social:true;remember();go("play")},"",{"aria-pressed":String(home&&V.social)});
@@ -401,10 +467,11 @@ function drawNav(){
   draw($("nav"),
     h("div",{class:"group grow",id:"tabs"},
       k(h("button",{type:"button",class:"mark","aria-label":t("play"),title:t("play"),"aria-current":home?"page":null,onclick:()=>go("play")},"RFO"),"nav-play"),
-      pages.map(p=>k(h("button",{class:"tab head",type:"button","aria-current":V.page===p?"page":null,onclick:()=>go(p)},t(p)),"nav-"+p))),
+      pages.map(p=>k(h("button",{class:"tab head",type:"button","aria-current":V.page===p?"page":null,onclick:()=>go(p)},t(p),p==="messages"&&fresh>0&&h("span",{class:"badge2"},fresh)),"nav-"+p))),
     h("div",{class:"group",id:"acts"},
       h("div",{class:"counts"},h("div",{},t("nPlayers")(up.reduce((n,s)=>n+people(s).length,0))),h("div",{},t("nServers")(up.length))),
-      k(h("button",{type:"button",class:"pill",title:t("playerName"),onclick:()=>go("settings")},face(S.player,"tiny"),h("bdi",{class:"cut"},S.player)),"nav-player"),
+      S.social.signed?k(h("button",{type:"button",class:"pill",title:t("account"),onclick:()=>go("account")},face(S.player,"tiny",S.social.connected?"on":"wait"),h("bdi",{class:"cut"},S.player)),"nav-player")
+        :k(btn(t("signIn"),()=>go("account"),"primary"),"nav-player"),
       friends,
       sq("theme",light?t("dark"):t("light"),light?"moon":"sun",flip),
       sq("settings",t("settings"),"gear",()=>go("settings"),"",{"aria-pressed":String(V.page==="settings")})),
@@ -420,6 +487,79 @@ function flip(e){
   if(document.startViewTransition)document.startViewTransition(apply);else apply();
   send({cmd:"set_prefs",theme});
 }
+/* Conversations by the other name in lower case; the one with an empty name is everyone. */
+function chats(){
+  const c=new Map([["",{key:"",name:"",last:null,unread:0}]]),so=S.social;
+  const at=n=>{const key=low(n);if(!c.has(key))c.set(key,{key,name:n,last:null,unread:0});return c.get(key)};
+  for(const p of so.people)if(!isMe(p.name))at(p.name).person=p;
+  for(const m of so.messages){
+    const x=m.to===null?c.get(""):at(isMe(m.from)?m.to:m.from);x.last=m;
+    if(!isMe(m.from)&&m.at>(so.read[x.key]||0))x.unread++;
+  }
+  if(V.who&&!c.has(V.who))at(V.whoName);
+  return c;
+}
+function unread(){let n=0;for(const x of chats().values())n+=x.unread;return n}
+const clock=at=>{const d=new Date(at*1000),o={hour:"2-digit",minute:"2-digit"};if(Date.now()-d>72e6)Object.assign(o,{day:"numeric",month:"numeric"});return d.toLocaleString(S.lang==="ar"?"ar-EG-u-nu-latn":"en-GB",o)};
+function drawMessages(){
+  const so=S.social;
+  if(!so.signed){draw($("p-messages"),h("div",{class:"empty"},h("p",{style:"margin-bottom:14px"},t("signFirst")),k(btn(t("signIn"),()=>go("account"),"primary"),"msg-in")));return}
+  const c=chats(),now=c.get(V.who)||c.get(""),old=$("talk"),same=old&&old.dataset.who===now.key;
+  const end=!same||old.scrollTop+old.clientHeight>=old.scrollHeight-40,top=old?old.scrollTop:0;
+  const list=[...c.values()].sort((a,b)=>(b.key==="")-(a.key==="")||(b.last?b.last.id:0)-(a.last?a.last.id:0)||!!b.person-!!a.person||a.name.localeCompare(b.name));
+  const lines=so.messages.filter(m=>m.to===null?now.key==="":now.key!==""&&low(isMe(m.from)?m.to:m.from)===now.key);
+  const state=x=>x.person?x.person.in_game?t("aroundGame"):t("aroundOne"):t("away");
+  const input=k(h("input",{type:"text","data-live":1,maxlength:500,placeholder:now.key?t("writeTo")(now.name):t("writeAll"),"aria-label":now.key?t("writeTo")(now.name):t("writeAll"),value:V.draft[now.key]||"",oninput:e=>{V.draft[now.key]=e.target.value}}),"say-"+now.key);
+  const say=()=>{const text=input.value.trim();if(!text)return;V.draft[now.key]="";input.value="";send({cmd:"send_message",to:now.key?now.name:null,text})};
+  input.addEventListener("keydown",e=>{if(e.key==="Enter")say()});
+  draw($("p-messages"),h("div",{class:"chat"},
+    h("div",{},h("div",{class:"chats","data-scroll":"chats"},list.map(x=>k(h("button",{type:"button","aria-pressed":String(x===now),onclick:()=>{V.who=x.key;V.whoName=x.name;render();const i=$("p-messages").querySelector("input");if(i)i.focus()}},
+      x.key?face(x.name,x.person?"":"off",x.person?"on":""):h("span",{class:"face",style:paint("everyone")},icon("people")),
+      h("span",{class:"grow"},h("span",{class:"cut",style:"display:block;font-weight:600"},x.key?h("bdi",{},x.name):t("everyone")),h("span",{class:"small dim cut",style:"display:block"},x.last?h("bdi",{},x.last.text):x.key?state(x):t("everyoneNote"))),
+      x.unread>0&&h("span",{class:"badge2"},x.unread)),"chat-"+x.key)))),
+    h("div",{},h("div",{class:"chathead"},h("h2",{class:"cut"},now.key?h("bdi",{},now.name):t("everyone")),h("div",{class:"small dim"},now.key?state(now):t("everyoneNote"))),
+      h("div",{class:"talk",id:"talk","data-who":now.key,tabindex:0},lines.length?lines.map(m=>h("div",{class:"msg"+(isMe(m.from)?" me":"")},h("small",{},h("bdi",{},isMe(m.from)?t("youSaid"):m.from),h("span",{class:"num"},clock(m.at))),h("div",{dir:"auto"},m.text))):h("p",{class:"dim",style:"margin:auto"},t("noMessages"))),
+      h("div",{class:"write"},input,k(btn(t("sendIt"),say,"primary",!so.connected),"say-go")))));
+  const box=$("talk");box.scrollTop=end?box.scrollHeight:top;
+  if(now.unread&&document.hasFocus()&&V.marked[now.key]!==now.last.at){V.marked[now.key]=now.last.at;send({cmd:"mark_read",who:now.key,at:now.last.at})}
+}
+function passwordField(label,obj,name,done,auto){
+  const e=k(h("input",{type:"password","data-live":1,maxlength:128,autocomplete:auto,value:obj[name],oninput:x=>{obj[name]=x.target.value}}),"pw-"+name);
+  e.addEventListener("keydown",x=>{if(x.key==="Enter")done()});
+  return h("label",{class:"f"},h("span",{class:"dim small"},label),e);
+}
+function drawAccount(){
+  const so=S.social,a=V.au,box=$("p-account");
+  if(so.signed){
+    a.pw=a.pw2="";
+    const s=byAddr(so.addr),n=V,save=()=>{if(n.npw!==n.npw2){toast("error",t("passDiffer"));return}send({cmd:"set_password",password:n.npw})};
+    draw(box,h("div",{class:"narrow set"},h("div",{class:"card set"},
+        h("div",{class:"row"},face(S.player,"",so.connected?"on":"wait"),h("div",{class:"grow"},h("h2",{class:"cut"},h("bdi",{},S.player)),h("div",{class:"small dim cut"},t("accIn")," ",h("bdi",{},s?nameOf(s):so.addr))),k(btn(t("signOut"),()=>send({cmd:"sign_out"})),"out")),
+        h("div",{class:"row small"},h("i",{class:"dot "+(so.connected?"on":"wait")}),so.connected?t("accOn"):t("accOff"),!so.connected&&so.trouble&&h("span",{class:"dim"},t("trb")[so.trouble]))),
+      h("div",{class:"card set"},h("h2",{},so.password?t("accChange"):t("accSet")),h("p",{class:"small dim"},so.password?t("accChangeNote"):t("accSetNote")),
+        passwordField(t("accPass"),n,"npw",save,"new-password"),passwordField(t("accPass2"),n,"npw2",save,"new-password"),h("p",{class:"small dim"},t("accNote")),
+        h("div",{},k(btn(t("accSave"),save,"primary",!so.connected||so.busy),"npw-go")))));
+    return;
+  }
+  V.npw=V.npw2="";
+  const list=S.servers.filter(s=>s.live.info&&s.live.info.accounts);
+  if(!list.length){draw(box,h("div",{class:"narrow set"},h("h1",{},t("signIn")),h("div",{class:"card set"},h("p",{},t("accNoServer")),h("div",{},btn(t("browse"),()=>go("servers",{tab:"all"}),"primary")))));return}
+  const s=list.find(x=>x.addr===a.addr)||list.find(x=>x.addr===S.last)||list[0];
+  const own=s.last_joined>0&&!s.locked;
+  if(a.name===null)a.name=own||S.own_name!=="Player"?S.own_name:"";
+  const done=()=>{if(a.make&&a.pw!==a.pw2){toast("error",t("passDiffer"));return}send({cmd:"sign_in",addr:s.addr,name:a.name,password:a.pw,create:a.make})};
+  const name=k(h("input",{type:"text","data-live":1,maxlength:32,autocomplete:"username",value:a.name,oninput:e=>{a.name=e.target.value}}),"acc-name");
+  name.addEventListener("keydown",e=>{if(e.key==="Enter")done()});
+  draw(box,h("div",{class:"narrow set"},h("h1",{},a.make?t("signUp"):t("signIn")),
+    own&&!a.make&&h("div",{class:"card set"},k(btn(h("span",{},t("accOwn")(S.own_name)),()=>send({cmd:"sign_in",addr:s.addr,name:S.own_name,password:null,create:false}),"primary big",so.busy),"own-go"),h("p",{class:"small dim"},t("accOwnNote"))),
+    h("div",{class:"card set"},
+      h("label",{class:"f"},h("span",{class:"dim small"},t("accServer")),k(h("select",{onchange:e=>{a.addr=e.target.value;render()}},list.map(x=>h("option",{value:x.addr,selected:x===s},nameOf(x)))),"acc-server")),
+      h("label",{class:"f"},h("span",{class:"dim small"},t("accName")),name),
+      passwordField(t("accPass"),a,"pw",done,a.make?"new-password":"current-password"),a.make&&passwordField(t("accPass2"),a,"pw2",done,"new-password"),
+      so.trouble&&h("div",{class:"why",role:"alert"},t("trb")[so.trouble]||so.trouble),
+      a.make&&h("p",{class:"small dim"},t("accNote")),
+      h("div",{class:"row"},k(btn(a.make?t("accMake"):t("accGo"),done,own&&!a.make?"":"primary",so.busy),"acc-go"),h("span",{class:"grow"}),k(btn(a.make?t("accHave"):t("accNone"),()=>{a.make=!a.make;render()},"quiet"),"acc-other")))));
+}
 function updateNote(){
   const u=S.update;
   if(u.state==="available")return h("div",{class:"note accent"},h("div",{class:"grow"},t("upAvail")(u.version)),btn(t("upNow"),()=>send({cmd:"install_update"}),"primary"));
@@ -430,7 +570,7 @@ function updateNote(){
 function notes(){
   const g=S.game,j=S.joining,out=[];
   if(j&&!j.failure&&j.stage==="in_game"&&(V.hideGame||j.slow)){const s=byAddr(j.addr);
-    out.push(h("div",{class:"note "+(j.slow?"warn":"")},h("i",{class:"dot "+(j.slow?"wait":"on")}),h("div",{class:"grow"},j.slow?t("lost"):t("inGame")(s?nameOf(s):j.addr))))}
+    out.push(h("div",{class:"note "+(j.slow?"warn":"")},h("i",{class:"dot "+(j.slow?"wait":"on")}),h("div",{class:"grow"},j.slow?S.bridge&&S.bridge.phase==="kicked"?t("err").E13[0]:t("lost"):t("inGame")(s?nameOf(s):j.addr))))}
   out.push(updateNote());
   if(!g.bridge_file)out.push(h("div",{class:"note warn"},t("noBridge")));
   if(!g.vodka&&!g.found)out.push(h("div",{class:"note warn"},h("div",{class:"grow"},t("noGame")),btn(t("chooseFolder"),()=>send({cmd:"pick_folder"}))));
@@ -474,19 +614,22 @@ function drawPlay(){
       host&&k(h("button",{type:"button",class:"tile make",onclick:()=>go("host")},h("h2",{},two(t("makeServer"))),h("span",{class:"dim"},t("makeNote"))),"make")));
 }
 function personRow(name,s,stranger){
-  return h("div",{class:"person"},face(name,s?"":"off",s?"on":""),
-    h("div",{class:"grow"},h("div",{class:"cut",style:"font-weight:600"},h("bdi",{},name)),!stranger&&h("div",{class:"small dim cut"},s?h("bdi",{},nameOf(s)):t("notSeen"))),
+  const here=s||aroundAs(name);
+  return h("div",{class:"person"},face(name,here?"":"off",here?"on":""),
+    h("div",{class:"grow"},h("div",{class:"cut",style:"font-weight:600"},h("bdi",{},name)),!stranger&&h("div",{class:"small dim cut"},s?h("bdi",{},nameOf(s)):aroundAs(name)?t("aroundOne"):t("notSeen"))),
     stranger?(name.toLowerCase()===S.player.toLowerCase()?h("span",{class:"small dim"},t("you")):!isFriend(name)&&k(btn(t("add"),()=>send({cmd:"add_friend",name}),"quiet"),"addp-"+s.addr+name))
-      :[s&&k(btn(t("connect"),()=>connect(s.addr),"",busy()),"join-"+name),
+      :[S.social.signed&&aroundAs(name)&&k(h("button",{type:"button",class:"icon","aria-label":t("message"),title:t("message"),onclick:()=>write(name)},icon("mail")),"mail-"+name),
+        s&&k(btn(t("connect"),()=>connect(s.addr),"",busy()),"join-"+name),
         k(h("button",{type:"button",class:"icon","aria-label":t("unfriend"),title:t("unfriend"),onclick:()=>send({cmd:"remove_friend",name})},icon("x")),"del-"+name)]);
 }
 function drawSide(){
   const side=$("side"),two_=V.page==="play";
   side.hidden=!two_;$("body").className=two_?"two":"";
   if(!two_)return;
+  const enter=!S.social.signed&&h("div",{class:"card set"},h("h2",{},t("signIn")),h("p",{class:"dim small"},t("signInWhy")),h("div",{},k(btn(t("signIn"),()=>go("account"),"primary"),"side-in")));
   if(!V.social){
     const o=S.host,u=S.update,state={idle:"",checking:t("upChecking"),up_to_date:t("upLatest"),failed:t("upFail"),available:t("upReady"),installing:t("upReady"),restart:t("upReady")}[u.state],b=S.bridge&&S.bridge.connected;
-    draw(side,o.available&&h("div",{class:"card set"},h("div",{class:"row"},h("h2",{class:"grow"},t("host")),h("i",{class:"dot "+(o.running?"on":o.busy?"wait":"")}),h("span",{class:"small dim"},o.running?t("online"):o.busy?t(o.busy):t("stoppedShort"))),
+    draw(side,enter,o.available&&h("div",{class:"card set"},h("div",{class:"row"},h("h2",{class:"grow"},t("host")),h("i",{class:"dot "+(o.running?"on":o.busy?"wait":"")}),h("span",{class:"small dim"},o.running?t("online"):o.busy?t(o.busy):t("stoppedShort"))),
         h("p",{class:"dim small"},o.running&&o.live?t("nPlayers")(o.live.info?o.live.info.players.length:0):t("makeNote")),k(btn(t("manage"),()=>go("host")),"manage")),
       h("div",{class:"card set"},h("h2",{},t("status")),
         h("div",{class:"row"},h("i",{class:"dot "+(S.game.running?"on":"")}),S.game.running?t("gameOn"):t("gameOff")),
@@ -498,14 +641,19 @@ function drawSide(){
   const input=k(h("input",{type:"text",maxlength:32,placeholder:t("friendHint"),"aria-label":t("friendHint"),value:V.friend,oninput:e=>{V.friend=e.target.value}}),"friend");
   input.addEventListener("keydown",e=>{if(e.key==="Enter"){input.value="";add()}});
   const seg=(v,label)=>k(h("button",{type:"button",class:"head","aria-pressed":String(V.stab===v),onclick:()=>{V.stab=v;render()}},label),"stab-"+v);
-  const at=S.friends.map(n=>[n,whereIs(n)]).sort((a,b)=>a[0].localeCompare(b[0])),on=at.filter(x=>x[1]),off=at.filter(x=>!x[1]);
+  const at=S.friends.map(n=>[n,whereIs(n)]).sort((a,b)=>a[0].localeCompare(b[0])),on=at.filter(x=>x[1]),open=at.filter(x=>!x[1]&&aroundAs(x[0])),off=at.filter(x=>!x[1]&&!aroundAs(x[0]));
+  const near=S.social.people.filter(p=>!isMe(p.name));
   const full=S.servers.filter(s=>people(s).length),mute=S.servers.some(s=>s.live.online&&!s.live.info);
   const cap=(x,n)=>h("div",{class:"cap"},x," ",ltr(n));
-  draw(side,h("div",{class:"card social"},h("div",{class:"stabs"},seg("friends",t("friends")),seg("now",t("nowOn"))),
+  if(V.stab==="around"&&!S.social.signed)V.stab="friends";
+  draw(side,enter,h("div",{class:"card social"},h("div",{class:"stabs"},seg("friends",t("friends")),S.social.signed&&seg("around",t("around")),seg("now",t("servers"))),
     h("div",{class:"people","data-scroll":"people"},
       V.stab==="friends"?[h("div",{class:"row"},input,k(btn(t("add"),()=>{input.value="";add()}),"friend-add")),
-          on.length>0&&cap(t("fIn"),on.length),on.map(([n,s])=>personRow(n,s)),off.length>0&&cap(t("fOut"),off.length),off.map(([n])=>personRow(n)),
+          on.length>0&&cap(t("fIn"),on.length),on.map(([n,s])=>personRow(n,s)),open.length>0&&cap(t("aroundNow"),open.length),open.map(([n])=>personRow(n)),off.length>0&&cap(t("fOut"),off.length),off.map(([n])=>personRow(n)),
           !at.length&&h("p",{class:"dim small"},t("noFriends"))]
+        :V.stab==="around"?[near.map(p=>h("div",{class:"person"},face(p.name,"","on"),h("div",{class:"grow"},h("div",{class:"cut",style:"font-weight:600"},h("bdi",{},p.name)),h("div",{class:"small dim"},p.in_game?t("aroundGame"):t("aroundOne"))),
+            k(h("button",{type:"button",class:"icon","aria-label":t("message"),title:t("message"),onclick:()=>write(p.name)},icon("mail")),"near-"+p.name),!isFriend(p.name)&&k(btn(t("add"),()=>send({cmd:"add_friend",name:p.name}),"quiet"),"nearf-"+p.name))),
+          !near.length&&h("p",{class:"dim small"},S.social.connected?t("nobodyAround"):t("accOff"))]
         :[full.map(s=>[h("div",{class:"row"},logo(s),h("div",{class:"grow"},h("div",{class:"cut",style:"font-weight:600"},h("bdi",{},nameOf(s))),h("div",{class:"small dim"},t("nPlayers")(people(s).length))),k(btn(t("connect"),()=>connect(s.addr),"",busy()),"now-"+s.addr)),people(s).map(p=>personRow(p,s,true))]),
           !full.length&&h("p",{class:"dim small"},t("nobody"))],
       mute&&h("p",{class:"dim small"},t("muteServers")))));
@@ -570,7 +718,7 @@ function toggle(label,on,cmd,key,note){
 }
 function drawSettings(){
   const p=S.prefs,c=S.cfg,u=S.update;
-  const name=k(h("input",{type:"text",maxlength:32,value:S.player}),"player");
+  const name=k(h("input",{type:"text",maxlength:32,value:S.own_name}),"player");
   name.addEventListener("keydown",e=>{if(e.key==="Enter")send({cmd:"set_player",name:name.value})});
   const lang=v=>k(h("button",{type:"button","aria-pressed":String(S.lang===v),onclick:()=>send({cmd:"set_prefs",lang:v})},v==="ar"?"العربية":"English"),"lang-"+v);
   const game=k(h("input",{type:"text",class:"ltr",value:c.game_exe,spellcheck:"false"}),"gx"),engine=k(h("input",{type:"text",class:"ltr",value:c.engine_exe,spellcheck:"false"}),"ex");
@@ -580,13 +728,13 @@ function drawSettings(){
   const again=Date.now()-V.reset<4000;
   draw($("p-settings"),h("h1",{},t("settings")),updateNote(),
     h("div",{class:"card set"},h("h2",{},t("player")),h("label",{class:"f"},h("span",{class:"dim small"},t("playerName")),
-      h("div",{class:"row"},name,btn(t("save"),()=>send({cmd:"set_player",name:name.value})))),h("p",{class:"small dim"},t("playerNote"))),
+      h("div",{class:"row"},name,btn(t("save"),()=>send({cmd:"set_player",name:name.value})))),h("p",{class:"small dim"},t("playerNote")),S.social.signed&&h("p",{class:"small dim"},t("playerSigned")(S.player))),
     h("div",{class:"card set"},h("h2",{},t("launcher")),
       h("div",{class:"line"},t("language"),h("div",{class:"seg"},lang("ar"),lang("en"))),
       toggle(t("autoUpdate"),p.auto_update,"set_prefs","auto_update"),toggle(t("minimize"),p.minimize_on_join,"set_prefs","minimize_on_join"),toggle(t("links"),p.links,"set_prefs","links"),
       h("div",{class:"line"},h("div",{},ltr("v"+S.version)," ",h("span",{class:"dim"},state),u.state==="failed"&&h("div",{class:"small dim ltr"},u.detail)),
         btn(t("upCheck"),()=>send({cmd:"check_update"}),"",["checking","installing","restart"].includes(u.state)))),
-    h("div",{class:"card set"},h("h2",{},t("inTheGame")),toggle(t("ambient"),c.suppress_ambient,"set_game","suppress_ambient",t("restartGame")),toggle(t("clothes"),c.sync_clothing,"set_game","sync_clothing",t("restartGame")),
+    h("div",{class:"card set"},h("h2",{},t("inTheGame")),toggle(t("clothes"),c.sync_clothing,"set_game","sync_clothing",t("restartGame")),
       h("div",{class:"line"},h("div",{},t("folder"),h("div",{class:"small dim"},S.game.found?ltr(S.game.folder||""):t("notFound"))),btn(t("change"),()=>send({cmd:"pick_folder"})))),
     h("div",{class:"card set"},h("h2",{},t("trouble")),h("div",{class:"tools"},
       btn(t("copyReport"),()=>send({cmd:"report"})),btn(t("openLogs"),()=>send({cmd:"open",what:"logs"})),S.game.vodka&&btn(t("openMods"),()=>send({cmd:"open",what:"mods"})),btn(t("openConfig"),()=>send({cmd:"open",what:"config"})),
@@ -606,20 +754,34 @@ function drawOverlay(){
   const j=S.joining,box=$("overlay");
   const veil=(label,...kids)=>h("div",{class:"veil"},h("div",{class:"dialog",tabindex:-1,role:"dialog","aria-modal":"true","aria-label":label},...kids));
   if(j&&!(j.stage==="in_game"&&!j.failure)){
-    const order=["server","files","game","connect"],at=order.indexOf(j.stage),s=byAddr(j.addr),f=j.failure;
+    const order=["server","files","game","connect"],at=order.indexOf(j.stage),s=byAddr(j.addr),f=j.failure,so=S.social;
+    /* Without a step, the player was already in the server. */
+    const title=at<0?t("gameOff"):t("joining");
     const hint=x=>f?null:x==="game"&&S.game.vodka?t("pressPlay"):x==="connect"?(j.slow?t("slow"):t("waitGame")):null;
-    const e=f&&(T[S.lang].err[f.code]||[f.code,""]);
-    draw(box,veil(t("joining"),
-      h("div",{class:"meet"},face(S.player),h("hr"),logo(s||{addr:j.addr,name:""},"mid")),
-      h("div",{},h("div",{class:"dim small"},t("joining")),h("h1",{class:"cut"},h("bdi",{},s?nameOf(s):j.addr))),
-      h("ol",{class:"steps"},order.map((x,i)=>h("li",{class:i<at?"done":i===at?(f?"fail":"now"):""},h("span",{class:"k"},i<at?"✓":i===at&&f?"!":""),h("div",{},t("s_"+x),i===at&&hint(x)&&h("small",{},hint(x)))))),
-      f&&h("div",{class:"why",role:"alert"},h("div",{class:"row"},h("b",{class:"grow"},e[0]),h("span",{class:"small dim ltr"},f.code)),h("div",{},e[1]),f.detail&&h("div",{class:"small",dir:"auto",style:"overflow-wrap:anywhere"},f.detail)),
-      f?h("div",{class:"row"},k(btn(t("retry"),()=>connect(j.addr),"primary"),"retry"),
+    const e=f&&(T[S.lang].err[f.code==="E15"&&so.signed?"E15b":f.code]||[f.code,""]);
+    /* A text that ends in a colon introduces the detail. */
+    const detail=f&&(f.code==="E14"?so.addr:f.detail),text=f&&(detail||!e[1].endsWith(":"))&&e[1];
+    draw(box,veil(title,
+      h("div",{class:"meet"},face(so.addr===j.addr?S.player:S.own_name),h("hr"),logo(s||{addr:j.addr,name:""},"mid")),
+      h("div",{},h("div",{class:"dim small"},title),h("h1",{class:"cut"},h("bdi",{},s?nameOf(s):j.addr))),
+      at>=0&&h("ol",{class:"steps"},order.map((x,i)=>h("li",{class:i<at?"done":i===at?(f?"fail":"now"):""},h("span",{class:"k"},i<at?"✓":i===at&&f?"!":""),h("div",{},t("s_"+x),i===at&&hint(x)&&h("small",{},hint(x)))))),
+      f&&h("div",{class:"why",role:"alert"},h("div",{class:"row"},h("b",{class:"grow"},e[0]),h("span",{class:"small dim ltr"},f.code)),text&&h("div",{},text),detail&&h("div",{class:"small",dir:"auto",style:"overflow-wrap:anywhere"},detail)),
+      f?h("div",{class:"row"},f.code==="E14"?[k(btn(t("accHere"),()=>send({cmd:"move_account",addr:j.addr}),"primary",so.busy),"acc-here"),!(s&&s.locked)&&k(btn(h("bdi",{},t("playAs")(S.own_name)),()=>connect(j.addr,true),"",so.busy),"play-own")]
+            :f.code==="E15"?k(btn(t("signIn"),()=>{V.au.addr=j.addr;V.au.make=false;send({cmd:"dismiss_join"});go("account")},"primary"),"to-account")
+            :k(btn(t("retry"),()=>connect(j.addr),"primary"),"retry"),
           f.code==="E02"&&S.update.state==="available"&&btn(t("upNow"),()=>{send({cmd:"dismiss_join"});send({cmd:"install_update"})}),
           f.code==="E03"&&btn(t("chooseFolder"),()=>{send({cmd:"dismiss_join"});send({cmd:"pick_folder"})}),
           k(btn(t("close"),()=>send({cmd:"dismiss_join"}),"quiet"),"close"))
        :h("div",{},k(btn(t("cancel"),()=>send({cmd:"cancel"})),"cancel")),
       !f&&h("div",{class:"bar"},h("i",{style:`width:${(Math.max(0,at)+1)*20}%`}))));
+  }else if(S.social.question){
+    const q=S.social.question,a=V.au,s=byAddr(q.addr),e=t(q.known?"accSame":"accNew");
+    /* The page still has what was typed, so the same order is given again. */
+    const sure=()=>send(S.social.signed?{cmd:"set_password",password:V.npw,sure:true}:{cmd:"sign_in",addr:q.addr,name:a.name,password:a.pw,create:a.make,sure:true});
+    draw(box,veil(e[0],
+      h("div",{},h("div",{class:"dim small"},t(S.social.signed?S.social.password?"accChange":"accSet":a.make?"signUp":"signIn")),h("h1",{class:"cut"},h("bdi",{},s?nameOf(s):q.addr)),ltr(q.addr,"dim")),
+      h("div",{class:"why",role:"alert"},h("b",{},e[0]),h("div",{},e[1]),q.known&&h("div",{class:"small",dir:"auto",style:"overflow-wrap:anywhere"},q.known)),
+      h("div",{class:"row"},k(btn(t("accSure"),sure,"primary"),"same-go"),k(btn(t("close"),()=>send({cmd:"dismiss_question"}),"quiet"),"same-no"))));
   }else if(S.link&&!busy()){
     const s=byAddr(S.link);
     draw(box,veil(t("linkTitle"),h("div",{},h("div",{class:"dim small"},t("linkTitle")),h("h1",{class:"cut"},h("bdi",{},s?nameOf(s):S.link)),ltr(S.link,"dim")),
@@ -629,7 +791,7 @@ function drawOverlay(){
   /* Not a button: the window can come to the front while the player is pressing keys. */
   if(!box.contains(document.activeElement))box.querySelector(".dialog").focus();
 }
-const PAGES={play:drawPlay,servers:drawServers,host:drawHost,settings:drawSettings,log:drawLog};
+const PAGES={play:drawPlay,servers:drawServers,messages:drawMessages,account:drawAccount,host:drawHost,settings:drawSettings,log:drawLog};
 function render(){
   if(!S)return;
   if(V.page==="host"&&!S.host.available)V.page="play";
@@ -641,19 +803,35 @@ function render(){
   /* The window's own buttons keep working behind a dialog. */
   for(const x of["tabs","acts","body"])$(x).inert=!!$("overlay").firstChild;
 }
-function toast(kind,text){
-  const e=h("div",{class:"toast "+kind},h("bdi",{},text));$("toasts").append(e);setTimeout(()=>e.remove(),kind==="error"?7000:3000);
+function toast(kind,text,ms=kind==="error"?7000:3000){
+  const e=h("div",{class:"toast "+kind},h("bdi",{},text));$("toasts").append(e);setTimeout(()=>e.remove(),ms);
   while($("toasts").children.length>4)$("toasts").firstChild.remove();
 }
+/* Says who came and what was written since the last look. */
+function social(){
+  const so=S.social;
+  if(!so.connected){V.lastMsg=V.around=null;return}
+  if(!so.people.length)return;
+  const names=new Set(so.people.map(p=>low(p.name)));
+  if(V.around)for(const p of so.people)if(!isMe(p.name)&&!V.around.has(low(p.name)))toast("ok",t("cameOn")(p.name),5000);
+  V.around=names;
+  const last=so.messages.length?so.messages[so.messages.length-1].id:0;
+  if(V.lastMsg!==null)for(const m of so.messages)if(m.id>V.lastMsg&&m.to!==null&&!isMe(m.from)&&!(V.page==="messages"&&V.who===low(m.from)&&document.hasFocus()))toast("ok",m.from+": "+m.text.slice(0,120),8000);
+  V.lastMsg=last;
+}
 function receive(m){
-  if(m.type==="state"){S=m;render()}
+  if(m.type==="state"){S=m;if(!S.social.signed)V.marked={};render();social()}
+  else if(m.type==="unsent"){const key=m.to===null?"":low(m.to);if(!V.draft[key])V.draft[key]=m.text;if(V.page==="messages")render()}
   else if(m.type==="log"){LOG=m.lines;if(S&&V.page==="log")drawLog()}
-  else if(m.type==="toast")toast(m.kind,(t("toast")[m.key]||m.key)+(m.detail?": "+m.detail:""));
+  else if(m.type==="toast"){
+    if(m.key==="password_set"){V.npw=V.npw2="";render()}
+    toast(m.kind,(t("toast")[m.key]||t("trb")[m.key]||m.key)+(m.detail?": "+m.detail:""));
+  }
   else if(m.type==="report")copy(m.text);
 }
 document.addEventListener("keydown",e=>{
   if(e.key!=="Escape"||!S)return;
-  if(S.joining&&S.joining.failure)send({cmd:"dismiss_join"});else if(S.link&&!busy())send({cmd:"dismiss_link"});
+  if(S.joining&&S.joining.failure)send({cmd:"dismiss_join"});else if(S.social.question)send({cmd:"dismiss_question"});else if(S.link&&!busy())send({cmd:"dismiss_link"});
 });
 if(window.chrome&&window.chrome.webview){window.chrome.webview.addEventListener("message",e=>receive(e.data));send({cmd:"ready"})}
 </script>

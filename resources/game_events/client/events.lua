@@ -3,10 +3,14 @@
 assert(rfo.side == "client", "game_events/client/events.lua must run on client")
 
 local spawned_once = false
+-- After a hole in the frames (the game's own menu or map) the last word on PvP may have been lost.
+local HOLE_MS = 3000
+local last_tick_ms = nil
 local is_downed = false
 local downed_start_ms = 0
 local downed_duration_ms = 5000
-local downed_cause_label = "Fatal Injury"
+local downed_cause_label = "إصابة قاتلة"
+local arrested = false -- by the police, not dead
 local grace_until_ms = 0
 local last_pvp_attacker = nil
 local last_pvp_hit_ms = 0
@@ -37,6 +41,14 @@ local last_falling = false
 local fall_started_ms = 0
 local freefall_reported = false
 local last_wanted = 0
+local story_out = false -- dead or arrested in the story, already told to the others
+
+-- The story keeps the game's own death and arrest: the hospital, the police station, the mission's restart.
+-- Ours, with the countdown and the respawn on the spot, is for PvP. Whoever is still choosing on the arrival screen
+-- stands in their own story.
+local function story_rules()
+    return _G._rfo_mode == "story" or (_G._rfo_mode == nil and _G._rfo_open_arrival ~= nil)
+end
 
 -- Hash -> Name lookup maps built once from catalog
 local weapon_names = nil
@@ -48,7 +60,7 @@ local function ensure_lookup_maps()
     end
     weapon_names = {
         [0] = "Unarmed",
-        [0xA2719263] = "Unarmed / Melee",
+        [0x5595784F] = "Unarmed / Melee",
     }
     vehicle_names = {}
     local cat = game.catalog()
@@ -133,9 +145,29 @@ rfo.on_net("events:clear_downed_ui", function(_payload)
     grace_until_ms = rfo.now_ms() + 1500
 end)
 
--- Broadcast killfeed notification
+-- Kill feed: who, and why in a second line of the text
+local FEED_MS, MAX_FEED = 6000, 4
+local feed, fed = {}, 0
+
+local function feed_icon(msg)
+    return msg:find("على يد", 1, true) and "target" or msg:find("الشرطة", 1, true) and "shield"
+        or msg:find("مركبة", 1, true) and "car" or "pulse"
+end
+
 rfo.on_net("events:killfeed", function(msg)
-    T.toast("killfeed", msg, "danger", 4200)
+    local what, why = tostring(msg):match("^([^\n]*)\n?(.*)$")
+    fed = fed + 1
+    feed[#feed + 1] = { id = "feed/" .. fed, what = what, why = why, icon = feed_icon(msg) }
+    if #feed > MAX_FEED then
+        table.remove(feed, 1)
+    end
+end)
+
+-- "*" is everyone, otherwise the ids of the friends who picked PvP too.
+rfo.on_net("pvp:players", function(ids)
+    if game.set_pvp_peers then
+        game.set_pvp_peers(ids ~= "*" and (ids or "") or nil)
+    end
 end)
 
 rfo.on_net("pvp:state", function(flag)
@@ -147,7 +179,7 @@ rfo.on_net("pvp:state", function(flag)
 end)
 
 rfo.on_net("pvp:banner", function(msg)
-    T.toast("pvp", msg, "danger", 4200)
+    T.toast("pvp", msg, "danger", 4200, nil, "target")
 end)
 
 rfo.on_net("pvp:take_damage", function(payload)
@@ -181,54 +213,58 @@ rfo.on_net("events:respawn_now", function(payload)
     end
     game.heal()
     last_health = 100.0
-    ui.notify("RFO: Respawned (" .. label .. ")")
+    T.toast("respawn", "رجعت للعب", "ok", 3500, label:find("[\216-\219]") and label or nil)
     local st = game.state()
     rfo.emit_server("events:player_respawned", string.format("%.2f|%.2f|%.2f|%s", rx or st.x, ry or st.y, rz or st.z, label))
 end)
 
--- Full-Screen Grayscale Effect + Front-and-Center Countdown Timer in Front of the Player
-local function draw_grayscale_death_screen(now_ms)
-    local elapsed = math.max(0, now_ms - downed_start_ms)
-    local remain_ms = math.max(0, downed_duration_ms - elapsed)
-    local remain_sec_ceil = math.max(0, math.ceil(remain_ms / 1000.0))
-    local remain_sec_exact = remain_ms / 1000.0
-    local pct = math.min(1.0, elapsed / math.max(1, downed_duration_ms))
+-- Grey world, and in front of it the seconds until the player is back
+local function draw_downed(now)
+    local gone = math.max(0, now - downed_start_ms)
+    local seconds = math.ceil(math.max(0, downed_duration_ms - gone) / 1000)
+    local x, y, w, h, slab = 0.320, 0.390, 0.360, 0.164, 0.112
 
+    T.begin("downed")
     if ui.draw_blur then
         ui.draw_blur(0.0, 0.0, 1.0, 1.0, 0.42, 0x26292EC4)
     end
     ui.draw_rect(0.0, 0.0, 1.0, 1.0, 0x3A3D4254)
-    ui.draw_rect(0.0, 0.0, 1.0, 0.045, 0x0D0F13D8)
-    ui.draw_rect(0.0, 0.955, 1.0, 0.045, 0x0D0F13D8)
-
-    local cx, pw, ph, py = 0.50, 0.330, 0.224, 0.375
-    local px = cx - pw * 0.5
-    T.panel(px, py, pw, ph, C.danger)
-    T.text("أنت مسقط على الأرض", cx, py + 0.016, T.size.title, C.title, 1)
-    T.text("السبب: " .. T.clip(downed_cause_label, 44), cx, py + 0.048, T.size.body, C.muted, 1)
-
-    local num_col = (remain_sec_ceil <= 2) and C.warn or C.text
-    ui.draw_text(tostring(remain_sec_ceil), cx, py + 0.072, 0.048, num_col, 1)
-
-    local sub_txt = "يقوم السيرفر بإعادة رسبنتك الآن..."
-    if remain_ms > 0 then
-        sub_txt = string.format("إعادة الرسبنة خلال %.1f ثانية", remain_sec_exact)
+    if ui.draw_gradient then
+        ui.draw_gradient(0.0, 0.0, 1.0, 0.220, 0x0D0F13D8, 0x0D0F1300, false)
+        ui.draw_gradient(0.0, 0.780, 1.0, 0.220, 0x0D0F1300, 0x0D0F13D8, false)
     end
-    T.text(sub_txt, cx, py + 0.144, T.size.body, C.text, 1)
+    T.panel(x, y, w, h, C.danger)
 
-    local bar_x, bar_y, bar_w = px + 0.024, py + 0.186, pw - 0.048
-    ui.draw_rect(bar_x, bar_y, bar_w, 0.012, C.inset)
-    if pct > 0.01 then
-        ui.draw_rect(bar_x, bar_y, bar_w * pct, 0.012, C.accent)
+    -- The slab of a menu's head, for the seconds.
+    local lean, cut = T.lean(h), T.cut
+    T.poly({ x, y + cut, x + T.lean(cut), y, x + slab, y, x + slab - lean, y + h, x, y + h }, C.danger)
+    for i, part in ipairs({ 0.42, 0.22, 0.10 }) do
+        T.slant(x + slab - lean + 0.0050 + (i - 1) * 0.0095, y, lean + 0.0050, h, T.faint(C.danger, part))
     end
+    T.turn("downed/seconds", seconds, -seconds, x, y, slab - lean * 0.5, h)
+    T.label(tostring(seconds), x + 0.0465, y + 0.004, 0.132, 0.1300, C.on_accent, 1, T.font.number)
+    T.turned()
+    T.label(seconds > 2 and "ثواني" or "ثانية", x + 0.0385, y + 0.120, 0.030, T.size.small, C.on_accent, 1)
+
+    local right = x + w - T.pad - 0.004
+    local room = right - x - slab - 0.026
+    T.label(arrested and "مسكتك الشرطة" or "طحت", right, y + 0.014, 0.046, 0.0340, C.text, 2, T.font.bold)
+    T.label(arrested and "انتهت المطاردة" or T.fit(downed_cause_label, room, T.size.body), right, y + 0.062, 0.028, T.size.body, C.muted, 2)
+    T.label(seconds > 0 and "ترجع للعب بعد شوي" or "نرجعك الحين", right, y + 0.098, 0.024, T.size.small, C.title, 2)
+    T.meter(x + slab + 0.004, y + 0.130, right - x - slab - 0.004, 0.0120, gone / math.max(1, downed_duration_ms), C.danger)
+    T.finish()
 end
 
 rfo.on_tick(function()
+    local now = rfo.now_ms()
+    if spawned_once and now - last_tick_ms > HOLE_MS and rfo.is_connected() then
+        rfo.emit_server("pvp:query", "")
+    end
+    last_tick_ms = now
     local st = game.state()
     if not st.valid then
         return
     end
-    local now = rfo.now_ms()
     -- 1. First World Spawn Event
     if not spawned_once and rfo.is_connected() then
         spawned_once = true
@@ -252,7 +288,7 @@ rfo.on_tick(function()
 
     -- 2. Active Downed State: Render Grayscale Screen + Front-Center 5s Countdown Timer
     if is_downed then
-        draw_grayscale_death_screen(now)
+        draw_downed(now)
         -- Offline failsafe ONLY if disconnected from server for >8.5s
         if not rfo.is_connected() and (now - downed_start_ms > 8500) then
             is_downed = false
@@ -261,7 +297,7 @@ rfo.on_tick(function()
             game.set_downed(false)
             game.unstuck_revive(st.x, st.y, st.z + 0.9)
             game.heal()
-            ui.notify("RFO Offline Failsafe: Respawned")
+            T.toast("respawn", "رجعناك للعب", "warn", 5000, "السيرفر ما يرد")
         end
         return
     end
@@ -271,10 +307,23 @@ rfo.on_tick(function()
         return
     end
 
+    if story_rules() then
+        local out = st.dead or st.being_arrested or false
+        if out and not story_out then
+            local cause = st.dead and classify_death_cause(st) or "Police Arrest"
+            rfo.emit_server("events:story_out", string.format("%s|%s", st.dead and "dead" or "arrested", cause))
+        end
+        story_out = out
+        if out then
+            last_health = st.health
+            return
+        end
+    end
+
     -- 3. Death Event -> Enter Grayscale Downed State on Ground & Notify Server for 5.0s Timer
     if st.dead then
         downed_cause_label = classify_death_cause(st)
-        is_downed = true
+        is_downed, arrested = true, false
         downed_start_ms = now
         downed_duration_ms = 5000
         ui.set_grayscale(true)
@@ -295,8 +344,7 @@ rfo.on_tick(function()
     -- 4. Police Arrest ("Busted") -> Grayscale 5s Server-Controlled Downed State
     if st.being_arrested then
         game.reset_arrest()
-        downed_cause_label = "Police Arrest"
-        is_downed = true
+        is_downed, arrested = true, true
         downed_start_ms = now
         downed_duration_ms = 5000
         ui.set_grayscale(true)
@@ -429,5 +477,39 @@ rfo.on_tick(function()
     if st.wanted_level ~= last_wanted then
         rfo.emit_server("events:wanted_changed", string.format("%d|%d", last_wanted, st.wanted_level))
         last_wanted = st.wanted_level
+    end
+end)
+
+-- Under the panels on the right, the newest below; also for whoever is down.
+rfo.on_tick(function()
+    if not T.visible() then
+        return
+    end
+    local now = rfo.now_ms()
+    for i = #feed, 1, -1 do
+        feed[i].until_ms = feed[i].until_ms or now + FEED_MS
+        if now >= feed[i].until_ms then
+            table.remove(feed, i)
+        end
+    end
+    local right, h, y = 0.986, 0.032, (T.hud_bottom or 0.016) + 0.008
+    local lean = T.lean(h)
+    local badge = 0.018 + lean
+    for _, f in ipairs(feed) do
+        local at = T.ease(f.id, y)
+        local what = T.fit(f.what, 0.126, T.size.small)
+        local why = T.fit(f.why, 0.114, T.size.tiny)
+        local what_w, why_w = T.width(what, T.size.small), why ~= "" and T.width(why, T.size.tiny) + 0.007 or 0
+        local w = badge + 0.006 + what_w + why_w + lean + 0.008
+        T.begin(f.id, "right")
+        T.slant(right - w, at, w, h, C.bg)
+        T.slant(right - badge, at, badge, h, C.danger)
+        T.icon(f.icon, right - badge * 0.5, at, h, 0.0160, C.on_accent)
+        T.label(what, right - badge - 0.006, at, h, T.size.small, C.text, 2)
+        if why ~= "" then
+            T.label(why, right - badge - 0.013 - what_w, at, h, T.size.tiny, C.muted, 2)
+        end
+        T.finish()
+        y = y + h + 0.006
     end
 end)

@@ -1,13 +1,20 @@
 //! Everything the page shows and every order it gives. No window code here.
 
+mod account;
+mod after;
+mod report;
+
+use after::After;
+use crate::cover::{steps, Loading};
 use crate::hosting::{self, Host};
-use crate::join::{self, BridgeStatus, End, Failure, Rig, Stage};
+use crate::join::{self, BridgeStatus, Failure, Rig, Stage};
 use crate::manifest::Manifest;
 use crate::servers::{self, Live};
 use crate::{config, game, update};
 use rfo_shared::{RfoConfig, DEFAULT_SERVER_PORT, PROTOCOL_VERSION};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +25,8 @@ use std::time::Duration;
 const REFRESH_EVERY: Duration = Duration::from_secs(15);
 const WATCH_EVERY: Duration = Duration::from_secs(2);
 const LOG_LINES: usize = 400;
+/// Written beside rfo.toml for a game that starts without VODKA.
+const ENGINE_CONFIG: &str = "rfo-game.toml";
 
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -69,6 +78,7 @@ struct Inner {
     prefs: config::Prefs,
     live: HashMap<String, Live>,
     joining: Option<Joining>,
+    heard: after::Heard,
     cancel: Arc<AtomicBool>,
     update: Update,
     release: Option<Manifest>,
@@ -78,6 +88,7 @@ struct Inner {
     /// `starting` or `stopping`.
     host_busy: Option<&'static str>,
     link: Option<String>,
+    social: account::Social,
     maximized: bool,
     log: VecDeque<String>,
     state_changed: bool,
@@ -90,6 +101,8 @@ struct Inner {
 pub struct App {
     inner: Mutex<Inner>,
     refresh: Mutex<Sender<()>>,
+    /// Wakes `account_loop`.
+    account: Mutex<Sender<()>>,
     /// Cleared while the window is minimised.
     pub visible: AtomicBool,
     wake: Box<dyn Fn() + Send + Sync>,
@@ -98,11 +111,18 @@ pub struct App {
     saving: Mutex<()>,
 }
 
-#[derive(Debug, Deserialize)]
+/// Not `Debug`: it carries passwords.
+#[derive(Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 enum Order {
     Ready,
-    Connect { addr: String },
+    /// `own`: under this computer's own name, although the account is on this server too.
+    Connect {
+        addr: String,
+        #[serde(default)]
+        own: bool,
+    },
+    MoveAccount { addr: String },
     Cancel,
     DismissJoin,
     DismissLink,
@@ -112,6 +132,23 @@ enum Order {
     ClearHistory,
     Refresh,
     SetPlayer { name: String },
+    SignIn {
+        addr: String,
+        name: String,
+        password: Option<String>,
+        create: bool,
+        #[serde(default)]
+        sure: bool,
+    },
+    DismissQuestion,
+    SignOut,
+    SetPassword {
+        password: String,
+        #[serde(default)]
+        sure: bool,
+    },
+    SendMessage { to: Option<String>, text: String },
+    MarkRead { who: String, at: u64 },
     SetPrefs {
         lang: Option<String>,
         theme: Option<String>,
@@ -119,7 +156,7 @@ enum Order {
         minimize_on_join: Option<bool>,
         links: Option<bool>,
     },
-    SetGame { suppress_ambient: Option<bool>, sync_clothing: Option<bool>, auto_inject_bridge: Option<bool> },
+    SetGame { sync_clothing: Option<bool>, auto_inject_bridge: Option<bool> },
     SetPaths { game_exe: String, engine_exe: String, extra_dlls: Vec<String> },
     PickFolder,
     ResetConfig,
@@ -156,6 +193,10 @@ fn play_dir() -> PathBuf {
     data_dir().join("play")
 }
 
+fn identity_path() -> PathBuf {
+    data_dir().join("player.json")
+}
+
 pub fn data_dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from).join("RFO Engine")
 }
@@ -169,10 +210,10 @@ impl App {
         let _ = std::fs::rename(&log_path, log_dir.join("launcher.previous.log"));
 
         // A launcher unpacked into a fresh folder has no rfo.toml of its own: adopt the installed
-        // one, so the player's name, token and server are not overwritten.
+        // one with the kept identity, so the player's name, token and server are not overwritten.
         let installed = [Some(play_dir().join("mods")), game::vodka_mods()];
         let installed = installed.into_iter().flatten().find_map(|m| config::load(&m.join("rfo.toml")).ok());
-        let (mut cfg, mut save) = config::adopt(config::load(&cfg_path).ok(), installed);
+        let (mut cfg, mut save) = config::adopt(config::load(&cfg_path).ok(), config::Identity::load(&identity_path()), installed);
         if cfg.player_token.trim().is_empty() {
             cfg.player_token = uuid::Uuid::new_v4().to_string();
             save = true;
@@ -187,6 +228,7 @@ impl App {
         let prefs = config::load_prefs(&config::prefs_path(&cfg_path), &cfg.server_addr);
 
         let (refresh, asked) = std::sync::mpsc::channel();
+        let (account, woken) = std::sync::mpsc::channel();
         let app = Arc::new(Self {
             inner: Mutex::new(Inner {
                 cfg,
@@ -194,6 +236,7 @@ impl App {
                 prefs,
                 live: HashMap::new(),
                 joining: None,
+                heard: Default::default(),
                 cancel: Arc::default(),
                 update: Update::Idle,
                 release: None,
@@ -202,6 +245,7 @@ impl App {
                 host: None,
                 host_busy: None,
                 link,
+                social: Default::default(),
                 maximized: false,
                 log: VecDeque::new(),
                 state_changed: true,
@@ -210,6 +254,7 @@ impl App {
                 asks: Vec::new(),
             }),
             refresh: Mutex::new(refresh),
+            account: Mutex::new(account),
             visible: AtomicBool::new(true),
             wake,
             log_file: Mutex::new(std::fs::File::create(log_path).ok()),
@@ -219,12 +264,51 @@ impl App {
         if let Err(e) = saved {
             app.log(format!("settings not saved: {e:#}"));
         }
+        app.keep_identity();
         let me = app.clone();
         std::thread::spawn(move || me.refresh_loop(&asked));
         let me = app.clone();
         std::thread::spawn(move || me.watch_loop());
+        let me = app.clone();
+        std::thread::spawn(move || me.account_loop(&woken));
         app.clone().check_update(true);
         app
+    }
+
+    /// Without a window and without the threads. `cfg_path` is where it saves.
+    #[cfg(test)]
+    fn for_tests(cfg: RfoConfig, prefs: config::Prefs, cfg_path: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(Inner {
+                cfg,
+                cfg_path,
+                prefs,
+                live: HashMap::new(),
+                joining: None,
+                heard: Default::default(),
+                cancel: Arc::default(),
+                update: Update::Idle,
+                release: None,
+                game_running: false,
+                bridge: None,
+                host: None,
+                host_busy: None,
+                link: None,
+                social: Default::default(),
+                maximized: false,
+                log: VecDeque::new(),
+                state_changed: false,
+                log_changed: false,
+                outbox: Vec::new(),
+                asks: Vec::new(),
+            }),
+            refresh: Mutex::new(std::sync::mpsc::channel().0),
+            account: Mutex::new(std::sync::mpsc::channel().0),
+            visible: AtomicBool::new(true),
+            wake: Box::new(|| {}),
+            log_file: Mutex::new(None),
+            saving: Mutex::new(()),
+        })
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -242,11 +326,17 @@ impl App {
     }
 
     /// What the loading screen shows, while the game starts and until the player is in the world.
-    pub fn loading(&self) -> Option<Value> {
+    pub fn loading(&self) -> Option<Loading> {
         let g = self.lock();
         let j = g.joining.as_ref().filter(|j| j.failure.is_none() && matches!(j.stage, Stage::Game | Stage::Connect))?;
-        let name = g.live.get(&j.addr).and_then(|l| l.info.as_ref()).map(|i| i.name.clone()).filter(|n| !n.is_empty());
-        Some(json!({ "lang": g.prefs.lang, "stage": j.stage, "server": name.unwrap_or_else(|| j.addr.clone()) }))
+        let look = g.live.get(&j.addr).and_then(|l| l.info.as_ref()).map(|i| {
+            json!({ "name": i.name, "title": i.title, "description": i.description, "tips": i.tips, "colors": i.colors })
+        });
+        Some(Loading {
+            stage: j.stage,
+            step: steps::proved(j.stage, g.bridge.as_ref()),
+            shown: json!({ "lang": g.prefs.lang, "server": j.addr, "look": look }),
+        })
     }
 
     pub fn in_world(&self) -> bool {
@@ -310,6 +400,13 @@ impl App {
         true
     }
 
+    fn keep_identity(&self) {
+        let own = config::Identity::of(&self.lock().cfg);
+        if let Some(Err(e)) = own.map(|own| own.save(&identity_path())) {
+            self.log(format!("player name not kept: {e:#}"));
+        }
+    }
+
     /// Takes the messages that wait for the page and the orders that wait for the window.
     pub fn drain(&self) -> (Vec<String>, Vec<Ask>) {
         let mut g = self.lock();
@@ -341,10 +438,11 @@ impl App {
     fn obey(self: &Arc<Self>, order: Order) {
         match order {
             Order::Ready => self.change(|g| g.log_changed = true),
-            Order::Connect { addr } => match servers::parse_target(&addr) {
-                Some(addr) => self.clone().connect(addr),
+            Order::Connect { addr, own } => match servers::parse_target(&addr) {
+                Some(addr) => self.clone().connect(addr, own),
                 None => self.toast("error", "bad_address", addr.chars().take(80).collect::<String>()),
             },
+            Order::MoveAccount { addr } => self.move_account(&addr),
             Order::Cancel => self.lock().cancel.store(true, Ordering::Release),
             Order::DismissJoin => self.change(|g| {
                 if g.joining.as_ref().is_some_and(|j| j.failure.is_some()) {
@@ -367,11 +465,18 @@ impl App {
                 Some(name) => {
                     self.change(|g| g.cfg.player_name = name);
                     if self.save_cfg() {
+                        self.keep_identity();
                         self.toast("ok", "saved", "");
                     }
                 }
                 None => self.toast("error", "bad_name", ""),
             },
+            Order::SignIn { addr, name, password, create, sure } => self.sign_in(&addr, &name, password, create, sure),
+            Order::DismissQuestion => self.dismiss_question(),
+            Order::SignOut => self.sign_out(),
+            Order::SetPassword { password, sure } => self.set_password(password, sure),
+            Order::SendMessage { to, text } => self.send_message(to, text),
+            Order::MarkRead { who, at } => self.mark_read(who, at),
             Order::SetPrefs { lang, theme, auto_update, minimize_on_join, links } => {
                 self.change(|g| {
                     if let Some(l) = lang.filter(|l| l == "ar" || l == "en") {
@@ -390,10 +495,9 @@ impl App {
                     self.apply_link_setting();
                 }
             }
-            Order::SetGame { suppress_ambient, sync_clothing, auto_inject_bridge } => {
+            Order::SetGame { sync_clothing, auto_inject_bridge } => {
                 self.change(|g| {
                     let c = &mut g.cfg;
-                    c.suppress_ambient = suppress_ambient.unwrap_or(c.suppress_ambient);
                     c.sync_clothing = sync_clothing.unwrap_or(c.sync_clothing);
                     c.auto_inject_bridge = auto_inject_bridge.unwrap_or(c.auto_inject_bridge);
                 });
@@ -505,7 +609,12 @@ impl App {
         addrs.push(&g.cfg.server_addr);
         addrs.extend(g.live.keys().map(String::as_str));
         let hide = |line: &String| {
+            // First: a name inside an address would leave the rest of it readable.
+            let line = report::hide_addresses(line, &addrs);
             let mut line = line.replace(&g.cfg.player_token, "<token>").replace(&g.cfg.player_name, "<player>");
+            if let Some(a) = &g.prefs.account {
+                line = line.replace(&a.token, "<token>").replace(&a.name, "<player>");
+            }
             for friend in &g.prefs.friends {
                 line = line.replace(friend, "<friend>");
             }
@@ -582,27 +691,35 @@ impl App {
     }
 
     fn store(&self, addr: &str, live: Live) {
-        let renamed = {
+        let learned = {
             let mut g = self.lock();
             let renamed = live.info.as_ref().is_some_and(|i| g.prefs.servers.learn_name(addr, &i.name));
+            let learned = account::learn_realm(&mut g.prefs, addr, &live) || renamed;
             let same = g.live.get(addr) == Some(&live);
             g.live.insert(addr.to_string(), live);
             g.state_changed |= !same || renamed;
-            renamed
+            learned
         };
         (self.wake)();
-        if renamed {
+        if learned {
             self.save_prefs();
         }
     }
 
     // ---- game ----
 
-    fn watch_loop(&self) {
+    /// Every question to the bridge goes through here: it may answer only once where the player goes next.
+    pub fn ask_bridge(&self) -> Option<BridgeStatus> {
+        let answer = game::bridge_status()?;
+        self.lock().heard.hear(&answer);
+        Some(answer)
+    }
+
+    fn watch_loop(self: &Arc<Self>) {
         loop {
             let running = game::is_running();
-            let bridge = if running { game::bridge_status() } else { None };
-            let host_ended = {
+            let bridge = if running { self.ask_bridge() } else { None };
+            let (host_ended, next) = {
                 let mut g = self.lock();
                 g.state_changed |= g.game_running != running || g.bridge != bridge;
                 g.game_running = running;
@@ -612,9 +729,16 @@ impl App {
                     g.host = None;
                     g.state_changed = true;
                 }
-                ended
+                // For a game that no join waits for any more; see `connect` for the others.
+                let free = !running && g.joining.as_ref().is_none_or(|j| j.failure.is_some());
+                let g = &mut *g;
+                (ended, if free { g.heard.next(&g.prefs.servers) } else { None })
             };
             (self.wake)();
+            if let Some(next) = next {
+                self.change(|g| g.asks.push(Ask::Restore));
+                self.clone().connect(next, false);
+            }
             if host_ended {
                 self.log("[server] ended by itself");
                 self.toast("error", "host_ended", "");
@@ -623,13 +747,14 @@ impl App {
         }
     }
 
-    fn connect(self: Arc<Self>, addr: String) {
+    fn connect(self: Arc<Self>, addr: String, own: bool) {
         let cancel = {
             let mut g = self.lock();
             if g.joining.as_ref().is_some_and(|j| j.failure.is_none()) {
                 return;
             }
             g.link = None;
+            g.heard = Default::default();
             g.cancel = Arc::default();
             g.joining = Some(Joining { addr: addr.clone(), stage: Stage::Server, slow: false, failure: None });
             g.state_changed = true;
@@ -638,20 +763,33 @@ impl App {
         (self.wake)();
         std::thread::spawn(move || {
             self.log(format!("joining {addr}"));
-            let mut rig = Real { app: self.clone(), addr, cancel };
+            let mut rig = Real { app: self.clone(), addr, own, realm: RefCell::default(), cancel };
             let end = join::run(&mut rig);
             self.log(format!("join ended: {end:?}"));
-            self.change(|g| {
+            let running = game::is_running();
+            let next = self.change(|g| {
                 g.asks.push(Ask::Restore);
-                match end {
-                    End::Failed(failure) => {
+                match g.heard.after(end, running, &g.prefs.servers) {
+                    After::Show(failure) => {
                         if let Some(j) = g.joining.as_mut() {
                             j.failure = Some(failure);
                         }
+                        None
                     }
-                    End::Left | End::Cancelled => g.joining = None,
+                    After::Join(next) => {
+                        g.joining = None;
+                        Some(next)
+                    }
+                    After::List => {
+                        g.joining = None;
+                        None
+                    }
                 }
             });
+            if let Some(next) = next {
+                self.log("the player picked another server in the game");
+                self.connect(next, false);
+            }
         });
     }
 
@@ -745,18 +883,20 @@ impl App {
         if port == 0 {
             return self.toast("error", "bad_address", "0");
         }
-        let (name, owner) = {
+        let (name, owner, realm) = {
             let mut g = self.lock();
             if g.host.is_some() || g.host_busy.is_some() {
                 return;
             }
             g.host_busy = Some("starting");
-            (format!("{} · RFO", g.cfg.player_name), format!("{}:{}", g.cfg.player_name, g.cfg.player_token))
+            let owner = account::owner_claims(&g.cfg, &g.prefs, port, hosting::lan_ip());
+            (format!("{} · RFO", g.cfg.player_name), owner, g.prefs.host_realm())
         };
         let me = self.clone();
         std::thread::spawn(move || {
+            me.save_prefs();
             let log = me.clone();
-            let started = Host::start(&exe, port, &name, &owner, move |line| log.log(line));
+            let started = Host::start(&exe, port, &name, &owner, &realm, move |line| log.log(line));
             let failed = me.change(|g| {
                 g.host_busy = None;
                 match started {
@@ -817,9 +957,10 @@ fn state(g: &mut Inner) -> Value {
         .map(|e| {
             let live = g.live.get(&e.addr).cloned().unwrap_or_default();
             let discord = live.info.as_ref().is_some_and(|i| discord_invite(&i.discord).is_some());
+            let locked = live.info.as_ref().is_some_and(|i| g.prefs.own_is_locked(&g.cfg.player_name, &i.accounts));
             json!({
                 "addr": e.addr, "name": e.name, "favorite": e.favorite, "last_joined": e.last_joined,
-                "saved": g.prefs.servers.get(&e.addr).is_some(),
+                "saved": g.prefs.servers.get(&e.addr).is_some(), "locked": locked,
                 "invite": servers::invite_link(&e.addr), "live": live, "discord": discord,
             })
         })
@@ -834,7 +975,9 @@ fn state(g: &mut Inner) -> Value {
         "maximized": g.maximized,
         "friends": g.prefs.friends,
         "prefs": { "theme": g.prefs.theme, "auto_update": g.prefs.auto_update, "minimize_on_join": g.prefs.minimize_on_join, "links": g.prefs.links },
-        "player": g.cfg.player_name,
+        "player": g.prefs.account.as_ref().map_or(&g.cfg.player_name, |a| &a.name),
+        "own_name": g.cfg.player_name,
+        "social": account::state(g),
         "servers": list,
         "last": g.prefs.servers.last().map(|e| e.addr.clone()),
         "link": g.link,
@@ -849,7 +992,7 @@ fn state(g: &mut Inner) -> Value {
         },
         "bridge": g.bridge,
         "cfg": {
-            "suppress_ambient": g.cfg.suppress_ambient, "sync_clothing": g.cfg.sync_clothing,
+            "sync_clothing": g.cfg.sync_clothing,
             "auto_inject_bridge": g.cfg.auto_inject_bridge, "game_exe": g.cfg.game_exe,
             "engine_exe": g.cfg.engine_exe, "extra_dlls": g.cfg.extra_dlls,
         },
@@ -867,6 +1010,9 @@ fn state(g: &mut Inner) -> Value {
 struct Real {
     app: Arc<App>,
     addr: String,
+    own: bool,
+    /// Of the server, once it has answered.
+    realm: RefCell<String>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -881,6 +1027,7 @@ impl Rig for Real {
                 }
                 g.cfg.server_addr = self.addr.clone();
             });
+            self.realm.replace(live.info.as_ref().map(|i| i.accounts.clone()).unwrap_or_default());
             self.app.save_prefs();
             self.app.save_cfg();
         }
@@ -893,7 +1040,16 @@ impl Rig for Real {
     }
 
     fn install(&mut self) -> Result<(), Failure> {
-        let cfg = self.app.lock().cfg.clone();
+        let cfg = {
+            let g = self.app.lock();
+            if !self.own && account::elsewhere(&g.cfg, &g.prefs, &self.addr, &self.realm.borrow()) {
+                return Err(Failure::new("E14", ""));
+            }
+            if account::locked_out(&g.cfg, &g.prefs, &self.addr, &self.realm.borrow()) {
+                return Err(Failure::new("E15", ""));
+            }
+            account::settings_for(&g.cfg, &g.prefs, &self.addr)
+        };
         match game::vodka_root() {
             Some(root) => {
                 let play = play_dir();
@@ -910,8 +1066,9 @@ impl Rig for Real {
             None => {
                 let (cfg, path) = {
                     let g = self.app.lock();
-                    (g.cfg.clone(), g.cfg_path.clone())
+                    (account::settings_for(&g.cfg, &g.prefs, &self.addr), g.cfg_path.with_file_name(ENGINE_CONFIG))
                 };
+                config::save(&path, &cfg).map_err(|e| Failure::new("E05", format!("{e:#}")))?;
                 game::start_engine(&cfg, &path, &|line| self.app.log(line))
             }
         }
@@ -922,12 +1079,16 @@ impl Rig for Real {
     }
 
     fn bridge(&self) -> Option<BridgeStatus> {
-        game::bridge_status()
+        self.app.ask_bridge()
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
     }
 
     fn wait(&self) -> bool {
         for _ in 0..10 {
-            if self.cancel.load(Ordering::Acquire) {
+            if self.cancelled() {
                 return false;
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -970,14 +1131,36 @@ mod tests {
     }
 
     #[test]
+    fn the_page_explains_every_failure_in_both_languages() {
+        let page = include_str!("ui.html");
+        let sources = [include_str!("join.rs"), include_str!("game.rs"), include_str!("app.rs"), include_str!("app/after.rs")];
+        let mut codes: Vec<&str> = sources.iter().flat_map(|s| s.split("Failure::new(\"").skip(1)).map(|s| &s[..3]).collect();
+        codes.sort();
+        codes.dedup();
+        assert!(codes.contains(&"E01") && codes.contains(&"E14"));
+        for code in codes {
+            assert_eq!(page.matches(&format!("{code}:[")).count(), 2, "{code}");
+        }
+    }
+
+    #[test]
     fn orders_of_the_page_are_understood() {
         for text in [
             r#"{"cmd":"ready"}"#,
             r#"{"cmd":"connect","addr":"a.com"}"#,
+            r#"{"cmd":"connect","addr":"a.com","own":true}"#,
+            r#"{"cmd":"move_account","addr":"a.com"}"#,
             r#"{"cmd":"set_prefs","lang":"en"}"#,
             r#"{"cmd":"set_prefs","theme":"light"}"#,
             r#"{"cmd":"add_friend","name":"x"}"#,
             r#"{"cmd":"window","what":"close"}"#,
+            r#"{"cmd":"sign_in","addr":"a.com","name":"x","password":null,"create":false}"#,
+            r#"{"cmd":"sign_in","addr":"a.com","name":"x","password":"y","create":true,"sure":true}"#,
+            r#"{"cmd":"dismiss_question"}"#,
+            r#"{"cmd":"set_password","password":"x"}"#,
+            r#"{"cmd":"set_password","password":"x","sure":true}"#,
+            r#"{"cmd":"send_message","to":null,"text":"x"}"#,
+            r#"{"cmd":"mark_read","who":"","at":5}"#,
             r#"{"cmd":"set_paths","game_exe":"","engine_exe":"","extra_dlls":[]}"#,
         ] {
             serde_json::from_str::<Order>(text).unwrap_or_else(|e| panic!("{text}: {e}"));

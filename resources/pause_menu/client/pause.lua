@@ -19,11 +19,26 @@ local HOLE_MS = 350
 -- The Esc sent to the game comes back through the keyboard too.
 local HANDOVER_MS = 1200
 local MAX_PLAYERS = 8
+local MAX_ROWS = 12
+local X, Y, W = 0.014, 0.110, 0.300
+local ROW_H, PLAYERS_HEAD, PLAYER_H = 0.045, 0.036, 0.028
 
-local menu = { open = false, sel = 1, sure = false, prev = {}, armed = false, last_ms = 0, quiet_until = 0 }
+-- `servers` is on while the list of servers stands in for the rows; `from` is the row it was opened with.
+local menu = { open = false, servers = false, from = 1, sel = 1, sure = false, prev = {}, armed = false, last_ms = 0, quiet_until = 0 }
 
 local function close()
     menu.open = false
+    menu.servers = false
+    menu.sure = false
+end
+
+local function back()
+    if not menu.servers then
+        close()
+        return
+    end
+    menu.servers = false
+    menu.sel = menu.from
     menu.sure = false
 end
 
@@ -37,32 +52,116 @@ local function open()
     end
 end
 
+-- Hands Esc over to the game's own menu.
+_G._rfo_game_menu = function()
+    if input.open_game_menu and input.open_game_menu() then
+        menu.quiet_until = rfo.now_ms() + HANDOVER_MS
+        close()
+    end
+end
+
+-- The launcher's saved servers, or nil when there is no other one to go to (or the bridge is older than 0.3.0).
+local function saved_servers()
+    local list = rfo.servers and rfo.switch_server and rfo.servers() or {}
+    for _, s in ipairs(list) do
+        if not s.current then
+            return list
+        end
+    end
+end
+
+local function server_rows(servers)
+    local list = {}
+    for i, s in ipairs(servers) do
+        local name = T.clip((s.name ~= "") and s.name or s.addr, 26)
+        local asking = menu.sure and i == menu.sel
+        list[i] = {
+            label = asking and "متأكد؟ اضغط Enter مرة ثانية للانتقال" or name,
+            icon = "server",
+            note = asking and T.clip(name, 18) or s.current and "أنت هنا" or "",
+            run = function()
+                if s.current then
+                    T.toast("pause", "أنت في هذا السيرفر الآن", "warn", 2500)
+                elseif not menu.sure then
+                    menu.sure = true
+                elseif rfo.switch_server(s.addr) then
+                    close()
+                    T.toast("pause", "جاري الانتقال إلى " .. name, "accent", 8000, "اللعبة تقفل وتفتح لحالها")
+                else
+                    menu.sure = false
+                    T.toast("pause", "ما قدرنا نغيّر السيرفر الآن", "danger", 3500)
+                end
+            end,
+        }
+    end
+    return list
+end
+
 local function rows()
+    local servers = saved_servers()
+    if menu.servers and servers then
+        return server_rows(servers)
+    end
     local list = {
-        { label = "متابعة اللعب", note = "Esc", run = close },
-        { label = "تغيير الشخصية", note = "F9", run = function()
+        { label = "متابعة اللعب", icon = "play", note = "Esc", run = close },
+        { label = "تغيير الشخصية", icon = "swap_person", note = T.key_name("character"), run = function()
             close()
             if _G._rfo_open_char_selector then
                 _G._rfo_open_char_selector()
             end
         end },
     }
+    if _G._rfo_open_design and game.wardrobe_open then
+        list[#list + 1] = { label = "تصميم الشخصية", icon = "brush", note = "ملابس", run = function()
+            close()
+            _G._rfo_open_design()
+        end }
+    end
+    if _G._rfo_mode == "pvp" and _G._rfo_open_loadout and game.set_loadout then
+        list[#list + 1] = { label = "تجهيزة الأسلحة", icon = "target", note = "PvP", run = function()
+            close()
+            _G._rfo_open_loadout()
+        end }
+    end
+    if _G._rfo_open_arrival then
+        local st = game.state()
+        list[#list + 1] = { label = "تغيير الطور والمكان", icon = "world", note = (_G._rfo_mode == "pvp") and "PvP" or "قصة", run = function()
+            if st.dead or st.downed then
+                T.toast("pause", "انتظر ترجع واقف أول", "warn", 2500)
+                return
+            end
+            close()
+            _G._rfo_open_arrival(false)
+        end }
+    end
     if rfo.get_role() == "admin" and _G._rfo_open_admin then
-        list[#list + 1] = { label = "قائمة الإدارة", note = "F8", run = function()
+        list[#list + 1] = { label = "قائمة الإدارة", icon = "shield", note = T.key_name("admin"), run = function()
             close()
             _G._rfo_open_admin()
         end }
     end
-    list[#list + 1] = { label = "الخريطة وإعدادات اللعبة", note = "قائمة اللعبة", run = function()
-        if input.open_game_menu and input.open_game_menu() then
-            menu.quiet_until = rfo.now_ms() + HANDOVER_MS
+    if _G._rfo_open_keys then
+        list[#list + 1] = { label = "أزرار التحكم", icon = "keyboard", note = "كيبورد", run = function()
             close()
-        end
-    end }
+            _G._rfo_open_keys()
+        end }
+    end
+    if _G._rfo_open_voice then
+        list[#list + 1] = { label = "الصوت والمايك", icon = "mic", note = T.key_name("talk"), run = function()
+            close()
+            _G._rfo_open_voice()
+        end }
+    end
+    list[#list + 1] = { label = "الخريطة وإعدادات اللعبة", icon = "map", note = "قائمة اللعبة", run = _G._rfo_game_menu }
+    if servers then
+        list[#list + 1] = { label = "تغيير السيرفر", icon = "server", run = function()
+            menu.servers, menu.from, menu.sel, menu.sure = true, menu.sel, 1, false
+        end }
+    end
     list[#list + 1] = {
         label = menu.sure and "متأكد؟ اضغط Enter مرة ثانية للخروج" or "الخروج إلى اللانشر",
-        note = "",
-        danger = true,
+        icon = "power",
+        color = C.danger,
         run = function()
             if not menu.sure then
                 menu.sure = true
@@ -86,52 +185,58 @@ local function pressed_keys()
     return p
 end
 
+-- Who else is here and what they are doing right now.
 local function draw_players(x, y, w)
     local peers = rfo.get_peers()
     local shown = math.min(#peers, MAX_PLAYERS)
-    local h = 0.040 + (math.max(shown, 1)) * 0.028 + 0.008
-    T.panel(x, y, w, h)
-    T.text(string.format("اللاعبون: %d", #peers + 1), x + w - T.pad, y + 0.012, T.size.body, C.title, 2)
+    local right = x + w - T.pad - 0.002
+    T.section("اللاعبون", x, y, w, PLAYERS_HEAD, "people", tostring(#peers + 1))
     if shown == 0 then
-        T.text("ما في أحد غيرك الآن", x + w - T.pad, y + 0.044, T.size.small, C.muted, 2)
+        T.label("ما في أحد غيرك الآن", right, y + PLAYERS_HEAD, PLAYER_H, T.size.small, C.muted, 2)
     end
     for i = 1, shown do
         local p = peers[i]
-        local ry = y + 0.040 + (i - 1) * 0.028
-        ui.draw_rect(x, ry, w, 0.0010, C.line)
-        T.text(T.clip(p.name, 20), x + w - T.pad, ry + 0.006, T.size.small, C.text, 2)
-        local ping = (p.ping_ms and p.ping_ms > 0) and string.format("%d ms", p.ping_ms) or "..."
-        ui.draw_text(ping, x + T.pad, ry + 0.006, T.size.small, C.muted, 0)
+        local ry = y + PLAYERS_HEAD + (i - 1) * PLAYER_H
+        local ping = (p.ping_ms and p.ping_ms > 0) and p.ping_ms or nil
+        local color = not ping and C.muted or ping < 80 and C.ok or ping < 160 and C.warn or C.danger
+        local name = T.fit(p.name, w * 0.42, T.size.small)
+        T.label(name, right, ry, PLAYER_H, T.size.small, C.text, 2)
+        local doing, tint = T.doing(p.id)
+        if doing then
+            T.tag(doing, right - T.width(name, T.size.small) - 0.006, ry + 0.004, PLAYER_H - 0.008, tint)
+        end
+        T.label(ping and string.format("%d ms", ping) or "...", x + T.pad + 0.004, ry, PLAYER_H, T.size.small, color, 0, T.font.number)
     end
-    return h
 end
 
 local function draw(list)
-    local mx, my, mw = 0.012, 0.120, 0.300
-    ui.draw_rect(0.0, 0.0, 1.0, 1.0, 0x120D1C78)
     local ping = (rfo.get_ping and rfo.get_ping()) or 0
-    local state = "غير متصل بالسيرفر"
+    local title, sub, color = "قائمة الإيقاف", "غير متصل بالسيرفر", C.danger
     if rfo.is_connected() then
-        state = (ping > 0) and string.format("متصل • البنق: %d ms", ping) or "متصل"
+        sub, color = (ping > 0) and string.format("متصل • البنق: %d ms", ping) or "متصل", C.ok
     end
-    T.head(mx, my, mw, "قائمة الإيقاف", state, rfo.is_connected() and C.ok or C.danger)
-
-    local row_h = 0.044
-    local y = my + T.head_h + T.gap
-    ui.draw_rect(mx, y, mw, #list * row_h, C.bg)
-    for i, it in ipairs(list) do
-        local ry = y + (i - 1) * row_h
-        local fg, dim = T.row(mx, ry, mw, row_h, i == menu.sel)
-        if it.danger and i ~= menu.sel then
-            fg = C.danger
+    if menu.servers then
+        title, sub, color = "تغيير السيرفر", "اللعبة تقفل وتفتح على السيرفر الجديد", nil
+        local _, _, page, pages = T.page(menu.sel, #list, MAX_ROWS)
+        if pages > 1 then
+            sub = string.format("صفحة %d من %d", page, pages)
         end
-        T.text(it.label, mx + mw - T.pad, ry + 0.012, T.size.body, fg, 2)
-        T.text(it.note, mx + T.pad, ry + 0.013, T.size.small, dim, 0)
     end
-    y = y + #list * row_h + T.gap
-    y = y + draw_players(mx, y, mw) + T.gap
-    ui.draw_rect(mx, y, mw, 0.038, C.bg)
-    T.hints({ { "Enter", "اختيار" }, { "↑↓", "تنقل" }, { "Esc", "رجوع" } }, mx + T.pad, y + 0.008, mw - 2 * T.pad, 3)
+    local rows_h = math.min(#list, MAX_ROWS) * ROW_H
+    local players_h = menu.servers and 0 or PLAYERS_HEAD + math.max(1, math.min(#rfo.get_peers(), MAX_PLAYERS)) * PLAYER_H + 0.006
+
+    T.begin("pause", "left")
+    T.dim("left")
+    local y, bottom = T.frame("pause", X, Y, W, T.head_h + 0.006 + rows_h + players_h + T.foot_h, title, sub, color)
+    T.turn("pause/view", menu.servers and "servers" or "main", menu.servers and 2 or 1, X - 0.004, y, W + 0.008, bottom - T.foot_h - y)
+    local hover, clicked = T.list("pause/" .. (menu.servers and "servers" or "main"), list, menu.sel, X, y + 0.002, W, MAX_ROWS, ROW_H)
+    if not menu.servers then
+        draw_players(X, y + 0.004 + rows_h, W)
+    end
+    T.turned()
+    T.foot(X, bottom, W, { { "Enter", "اختيار" }, { "↑↓", "تنقل" }, { "Esc", "رجوع" } })
+    T.finish()
+    return hover, clicked
 end
 
 rfo.on_tick(function()
@@ -147,8 +252,10 @@ rfo.on_tick(function()
         -- Every frame, also under the other menus: each of them closes with Esc.
         input.block_key(VK.esc)
     end
+    T.pause_open = menu.open
     if T.selector_open or T.admin_open or now < menu.quiet_until or not st.valid then
         close()
+        T.pause_open = false
         menu.armed = false
         return
     end
@@ -159,7 +266,7 @@ rfo.on_tick(function()
 
     if tapped then
         if menu.open then
-            close()
+            back()
         else
             open()
         end
@@ -180,8 +287,8 @@ rfo.on_tick(function()
     elseif p.down or p.num2 or p.pad_down then
         menu.sel = (menu.sel % #list) + 1
         menu.sure = false
-    elseif p.back or p.num0 or p.pad_b then
-        close()
+    elseif p.back or p.num0 or p.pad_b or T.mouse_back() then
+        back()
         return
     elseif p.enter or p.num5 or p.pad_a then
         menu.sel = math.min(menu.sel, #list)
@@ -192,5 +299,14 @@ rfo.on_tick(function()
         list = rows()
     end
     menu.sel = math.min(menu.sel, #list)
-    draw(list)
+    local hover, clicked = draw(list)
+    T.use_mouse()
+    if hover and hover ~= menu.sel then
+        menu.sel = hover
+        menu.sure = false
+    end
+    if clicked then
+        T.spend_click()
+        list[clicked].run()
+    end
 end)

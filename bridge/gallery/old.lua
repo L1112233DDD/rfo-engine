@@ -1,0 +1,37 @@
+-- bridge/gallery/old.lua
+-- The server's scripts on the bridge of 0.2.9: everything square and without movement, but nothing breaks.
+
+local ENTER, ESC, DOWN, F7, F8, F9 = 0x0D, 0x1B, 0x28, 0x76, 0x77, 0x78
+
+scene("old", function()
+    stage.wait(300)
+    stage.shot("old-arrival")
+    stage.into_world()
+    stage.shot("old-world")
+    stage.tap(ESC)
+    stage.wait(300)
+    stage.shot("old-pause")
+    stage.tap(ESC)
+    stage.wait(200)
+    stage.tap(F8)
+    stage.wait(300)
+    stage.shot("old-admin")
+    stage.tap(F8)
+    stage.wait(200)
+    stage.tap(F9)
+    stage.wait(300)
+    stage.tap(DOWN)
+    stage.shot("old-character")
+    stage.tap(ENTER)
+    assert(stage.last_sent("char:confirm_spawn") and not rfo_ui.selector_open, "there is no design page to come after it")
+    stage.tap(F7)
+    assert(stage.last_sent("radar:request_meetup"))
+    stage.net("pvp:zone", "-6500|3700|-6100|4100|أوشن بيتش")
+    stage.net("events:killfeed", "Faisal طاح\nقتال PvP على يد: عادل")
+    stage.wait(200)
+    stage.shot("old-signs")
+    stage.state.dead = true
+    stage.net("char:go", "pvp")
+    stage.wait(500)
+    stage.shot("old-downed")
+end)

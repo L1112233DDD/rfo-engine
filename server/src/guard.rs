@@ -1,7 +1,7 @@
 //! Pure validation / anti-abuse rules for untrusted client input (no I/O, unit tested).
 
-use rfo_shared::{PeerExtState, Vec3};
-use std::net::IpAddr;
+use rfo_shared::{PeerExtState, Vec3, VOICE_NEAR_M};
+use std::net::{IpAddr, Ipv6Addr};
 
 /// Sustained speed allowed for a non-admin player without teleport grace (m/s).
 pub const MOVE_SPEED: f32 = 185.0;
@@ -10,6 +10,10 @@ pub const MOVE_BURST: f32 = 250.0;
 /// TCP snapshots stay on until a UDP State/Input from this client is newer than this.
 /// The bridge only sends State over UDP while it is receiving server datagrams.
 pub const UDP_CONFIRM_MS: u64 = 1500;
+/// A player of whom nothing new came for longer stands still. The bridge does the same for a game that hangs.
+const SILENT_MS: u64 = 250;
+/// A player whose UDP was silent this long does not get voices.
+const VOICE_REACH_MS: u64 = 10_000;
 
 pub fn is_valid_vec3(v: Vec3) -> bool {
     v.x.is_finite()
@@ -49,6 +53,14 @@ pub fn sanitize_ext(ext: &mut PeerExtState) {
     }
 }
 
+/// The last word of a lost connection is repeated in every snapshot: with its speed, the car would drive on.
+pub fn hold_if_silent(ext: &mut PeerExtState, state_ms: u64, now: u64) {
+    if now.saturating_sub(state_ms) > SILENT_MS {
+        ext.vel = Vec3::default();
+        ext.veh_speed = 0.0;
+    }
+}
+
 /// Serial-number comparison (wrap-safe). `last == 0` means nothing received yet.
 pub fn seq_is_newer(seq: u32, last: u32) -> bool {
     last == 0 || (seq != last && seq.wrapping_sub(last) < 0x8000_0000)
@@ -56,6 +68,20 @@ pub fn seq_is_newer(seq: u32, last: u32) -> bool {
 
 pub fn same_ip(a: IpAddr, b: IpAddr) -> bool {
     a.to_canonical() == b.to_canonical()
+}
+
+/// The address limits are kept for. An IPv6 line has countless addresses, so its first half stands for all of them.
+pub fn household(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from_bits(v6.to_bits() >> 64 << 64)),
+        v4 => v4,
+    }
+}
+
+/// Whether a voice goes to a listener: one the server can reach, and close by when it is meant for those.
+pub fn hears(near: bool, speaker: Vec3, listener: Vec3, listener_udp_ms: u64, now: u64) -> bool {
+    now.saturating_sub(listener_udp_ms) < VOICE_REACH_MS
+        && (!near || speaker.dist2(listener) <= VOICE_NEAR_M * VOICE_NEAR_M)
 }
 
 pub fn tcp_snapshot_needed(last_udp_state_ms: u64, now: u64) -> bool {
@@ -105,6 +131,15 @@ impl MoveBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voices_reach_who_they_should() {
+        let at = |x: f32| Vec3 { x, y: 0.0, z: 0.0 };
+        assert!(hears(false, at(0.0), at(9000.0), 50_000, 50_500));
+        assert!(!hears(false, at(0.0), at(1.0), 0, 50_500), "no UDP to this player");
+        assert!(hears(true, at(0.0), at(VOICE_NEAR_M - 1.0), 50_000, 50_500));
+        assert!(!hears(true, at(0.0), at(VOICE_NEAR_M + 1.0), 50_000, 50_500));
+    }
 
     fn at(x: f32) -> Vec3 {
         Vec3 { x, y: 10.0, z: 0.0 }
@@ -167,11 +202,25 @@ mod tests {
     }
 
     #[test]
+    fn a_player_nothing_is_heard_of_stands_still() {
+        let moving = PeerExtState { vel: at(30.0), veh_speed: 30.0, veh_pos: at(500.0), ..Default::default() };
+        let mut ext = moving.clone();
+        hold_if_silent(&mut ext, 1_000, 1_250);
+        assert_eq!((ext.vel, ext.veh_speed), (moving.vel, 30.0));
+        hold_if_silent(&mut ext, 1_000, 1_251);
+        assert_eq!((ext.vel, ext.veh_speed, ext.veh_pos), (Vec3::default(), 0.0, moving.veh_pos));
+    }
+
+    #[test]
     fn udp_rules() {
         let a: IpAddr = "10.0.0.1".parse().unwrap();
         let mapped: IpAddr = "::ffff:10.0.0.1".parse().unwrap();
         assert!(same_ip(a, mapped));
         assert!(!same_ip(a, "10.0.0.2".parse().unwrap()));
+        let house = |ip: &str| household(ip.parse().unwrap());
+        assert_eq!(household(mapped), a);
+        assert_eq!(house("2001:db8:1:2:aaaa::1"), house("2001:db8:1:2:bbbb::9"));
+        assert_ne!(house("2001:db8:1:2::1"), house("2001:db8:1:3::1"));
         assert!(tcp_snapshot_needed(0, 5_000));
         assert!(!tcp_snapshot_needed(4_000, 5_000));
         assert!(tcp_snapshot_needed(1_000, 5_000));

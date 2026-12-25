@@ -3,17 +3,21 @@
 assert(rfo.side == "server", "game_events/server/main.lua must run on server")
 
 local DOWNED_DURATION_MS = 5000 -- 5.0 seconds downed on ground with grayscale screen before respawn
+local SAFE_AFTER_SPAWN_MS = 4000 -- no player damage this long after a respawn, an arrival or a change of mode
+local CHOOSING_MS = 60000 -- the same on a first visit, while the character page holds the player still, at the longest
+local SAFE_AGAIN_MS = 12000 -- another arrival or change of mode sooner than this does not protect again
+local STORY_OUT_MS = 5000 -- a death or arrest in the story sooner than this after the last one is not told
 
 -- Verified safe land points across Leonida / Vice City (used if player drowns in water or falls under map)
 local SAFE_LAND_SPAWNS = {
-    { name = "Jason's House (Key Lento)",      x = -2339.1, y = -5535.5, z = 3.2 },
-    { name = "Ocean Beach (Vice City)",        x =  1941.1, y =  1154.6, z = 5.0 },
-    { name = "Sunlite Motel (Ocean Beach)",    x =  1914.6, y =   414.8, z = 7.0 },
-    { name = "X Hotel Downtown (Vice City)",   x = -1778.3, y =  -513.0, z = 4.0 },
-    { name = "Grand Majestic (Tequesta)",      x = -1077.5, y = -1303.6, z = 3.8 },
-    { name = "Big Day Motel (Ambrosia)",       x = -2787.8, y =  4520.2, z = 23.8 },
-    { name = "Easy Inn Motel (Port Gellhorn)", x = -6105.7, y =  4371.8, z = 16.3 },
-    { name = "Plaza Island (Watson Bay)",      x = -5141.3, y = -3120.5, z = 3.8 },
+    { name = "منزل جيسون • كي لينتو",          x = -2339.1, y = -5535.5, z = 3.2 },
+    { name = "شاطئ أوشن بيتش",                 x =  1941.1, y =  1154.6, z = 5.0 },
+    { name = "نزل سانلايت • أوشن بيتش",        x =  1914.6, y =   414.8, z = 7.0 },
+    { name = "وسط فايس سيتي",                  x = -1778.3, y =  -513.0, z = 4.0 },
+    { name = "غراند ماجستيك • تيكيستا",        x = -1077.5, y = -1303.6, z = 3.8 },
+    { name = "نزل بيغ داي • أمبروزيا",         x = -2787.8, y =  4520.2, z = 23.8 },
+    { name = "نزل إيزي إن • بورت غيلهورن",     x = -6105.7, y =  4371.8, z = 16.3 },
+    { name = "جزيرة بلازا • واتسون باي",       x = -5141.3, y = -3120.5, z = 3.8 },
 }
 
 -- Per-player authoritative gameplay state tracked on the server
@@ -39,6 +43,9 @@ local function ensure_player(id, name)
             vehicle = "None",
             wanted = 0,
             env_state = "normal",
+            safe_until = 0,
+            safe_again = 0, -- when an arrival protects again
+            settled = false, -- has picked a character
         }
         pstate[id] = p
     else
@@ -82,14 +89,98 @@ end
 
 rfo.log("Resource [game_events] v2 loaded (All GTA VI Events + Grayscale 5s Downed Respawn)")
 
+local function in_pvp(id)
+    return _G._rfo_mode_of ~= nil and _G._rfo_mode_of(id) == "pvp"
+end
+
+-- The admin switch opens fire for everyone; otherwise both players must have picked the PvP mode.
+local function may_hurt(a, b)
+    return pvp_enabled or (in_pvp(a) and in_pvp(b))
+end
+
+-- Who this player can fight: "*" is everyone. Goes out before the switch, so nobody is a target by accident.
+local function send_pvp(id)
+    local targets = "*"
+    if not pvp_enabled then
+        local ids = {}
+        for pid, _ in pairs(pstate) do
+            if pid ~= id and in_pvp(pid) then
+                ids[#ids + 1] = pid
+            end
+        end
+        table.sort(ids)
+        targets = table.concat(ids, ",")
+    end
+    rfo.emit_client(id, "pvp:players", targets)
+    rfo.emit_client(id, "pvp:state", (pvp_enabled or in_pvp(id)) and "1" or "0")
+end
+
+local function send_pvp_to_all()
+    for id, _ in pairs(pstate) do
+        send_pvp(id)
+    end
+end
+
 rfo.on_join(function(id, name)
     ensure_player(id, name)
-    rfo.emit_client(id, "pvp:state", pvp_enabled and "1" or "0")
+    send_pvp(id)
 end)
 
 rfo.on_net("pvp:query", function(id, name, _payload)
     ensure_player(id, name)
-    rfo.emit_client(id, "pvp:state", pvp_enabled and "1" or "0")
+    send_pvp(id)
+end)
+
+-- Whoever arrives over and over, or right after opening fire, would never be a target.
+local function protect_arrival(p)
+    local now = rfo.now_ms()
+    if now >= p.safe_again then
+        p.safe_until, p.safe_again = now + SAFE_AFTER_SPAWN_MS, now + SAFE_AGAIN_MS
+    end
+end
+
+if _G._rfo_mode_hooks then
+    _G._rfo_mode_hooks[#_G._rfo_mode_hooks + 1] = function(id, name, mode)
+        if mode then
+            protect_arrival(ensure_player(id, name))
+        end
+        send_pvp_to_all()
+        if mode == "pvp" then
+            rfo.emit_all_clients("pvp:banner", name .. " دخل طور PvP")
+        end
+    end
+end
+
+-- After char_select's own handler (resources load by name), so the mode is already the new one.
+rfo.on_net("char:arrive", function(id, name, payload)
+    if in_pvp(id) and tostring(payload):find("^pvp|") then
+        local p = ensure_player(id, name)
+        if p.armed then
+            protect_arrival(p)
+        else -- one minute in all, however often they go back to the arrival screen
+            p.choosing_until = p.choosing_until or rfo.now_ms() + CHOOSING_MS
+            p.safe_until = math.max(p.safe_until, p.choosing_until)
+        end
+    end
+end)
+
+rfo.on_net("char:confirm_spawn", function(id, name, _payload)
+    local p = ensure_player(id, name)
+    if not p.settled then
+        p.settled = true
+        -- In PvP the weapons page comes next and holds them still: the short protection begins once they are armed.
+        if not in_pvp(id) or p.armed then
+            p.safe_until = rfo.now_ms() + SAFE_AFTER_SPAWN_MS
+        end
+    end
+end)
+
+rfo.on_net("pvp:armed", function(id, name, _payload)
+    local p = ensure_player(id, name)
+    if not p.armed and in_pvp(id) then
+        p.armed = true
+        p.safe_until = rfo.now_ms() + SAFE_AFTER_SPAWN_MS -- once, however long the choice took
+    end
 end)
 
 rfo.on_net("pvp:toggle", function(id, name, _payload)
@@ -99,7 +190,7 @@ rfo.on_net("pvp:toggle", function(id, name, _payload)
     pvp_enabled = not pvp_enabled
     rfo.kv_set("server:pvp", pvp_enabled and "1" or "0")
     rfo.log(string.format("[PvP] Admin %s toggled Server PvP -> %s", name, tostring(pvp_enabled)))
-    rfo.emit_all_clients("pvp:state", pvp_enabled and "1" or "0")
+    send_pvp_to_all()
     rfo.emit_all_clients(
         "pvp:banner",
         pvp_enabled
@@ -109,9 +200,6 @@ rfo.on_net("pvp:toggle", function(id, name, _payload)
 end)
 
 rfo.on_net("pvp:hit", function(attacker_id, attacker_name, payload)
-    if not pvp_enabled then
-        return
-    end
     local attacker_p = ensure_player(attacker_id, attacker_name)
     if attacker_p.downed then
         return
@@ -124,7 +212,7 @@ rfo.on_net("pvp:hit", function(attacker_id, attacker_name, payload)
         return
     end
     local victim_p = pstate[victim_id]
-    if not victim_p or victim_p.downed then
+    if not victim_p or victim_p.downed or not may_hurt(attacker_id, victim_id) then
         return
     end
     -- Authoritative server-side 3D distance & liveness validation against remote PvP spoofing!
@@ -142,12 +230,17 @@ rfo.on_net("pvp:hit", function(attacker_id, attacker_name, payload)
     local dy = att_live.y - vic_live.y
     local dz = att_live.z - vic_live.z
     local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
-    local is_melee = (not att_live.in_vehicle) and (weap == "0x0" or weap == "0xA2719263")
+    local is_melee = (not att_live.in_vehicle) and (weap == "0x0" or weap == "0x5595784F" or weap == "0xA2719263")
     local max_dist = is_melee and 14.0 or 380.0
     if dist > max_dist then
         return
     end
     local now = rfo.now_ms()
+    -- Opening fire gives up the attacker's own protection.
+    attacker_p.safe_until, attacker_p.settled, attacker_p.armed = 0, true, true
+    if now < victim_p.safe_until then
+        return
+    end
     local key = attacker_id .. "->" .. victim_id
     if last_hit_ms[key] and (now - last_hit_ms[key] < 95) then
         return
@@ -206,7 +299,7 @@ rfo.on_net("events:player_died", function(player_id, player_name, payload)
     local z = tonumber(parts[3]) or 3.0
     local cause_hash = parts[4] or "0x0"
     local in_veh = (parts[5] == "1")
-    local cause_label = clip(parts[6] or (in_veh and "Vehicle Crash" or "Fatal Injury"), 120)
+    local cause_label = clip(parts[6] or (in_veh and "حادث مركبة" or "إصابة قاتلة"), 120)
 
     local now = rfo.now_ms()
     p.downed = true
@@ -223,7 +316,26 @@ rfo.on_net("events:player_died", function(player_id, player_name, payload)
     ))
 
     rfo.emit_client(player_id, "events:downed_ack", string.format("%d|%s", DOWNED_DURATION_MS, cause_label))
-    rfo.emit_all_clients("events:killfeed", string.format("%s downed (%s) • 5s", player_name, cause_label))
+    rfo.emit_all_clients("events:killfeed", string.format("%s طاح\n%s", player_name, cause_label)) -- who, and why
+end)
+
+-- In the story the game itself brings the player back; the others are only told.
+rfo.on_net("events:story_out", function(player_id, player_name, payload)
+    local p = ensure_player(player_id, player_name)
+    local now = rfo.now_ms()
+    if in_pvp(player_id) or (p.story_out_ms and now - p.story_out_ms < STORY_OUT_MS) then
+        return
+    end
+    p.story_out_ms = now
+    local parts = split_pipe(payload)
+    if parts[1] == "arrested" then
+        rfo.log(string.format("[Event:Arrest] %s busted by police in the story", player_name))
+        rfo.emit_all_clients("events:killfeed", string.format("%s مسكته الشرطة", player_name))
+    else
+        p.deaths = p.deaths + 1
+        rfo.log(string.format("[Event:Death] %s died in the story (%s | deaths=%d)", player_name, clip(parts[2] or "", 120), p.deaths))
+        rfo.emit_all_clients("events:killfeed", string.format("%s مات\n%s", player_name, clip(parts[2] or "", 120)))
+    end
 end)
 
 local function cancel_downed(player_id)
@@ -233,12 +345,19 @@ local function cancel_downed(player_id)
     end
     p.downed = false
     p.respawn_at = 0
+    p.safe_until = math.max(p.safe_until, rfo.now_ms() + SAFE_AFTER_SPAWN_MS)
     rfo.emit_client(player_id, "events:clear_downed_ui", "")
     return true
 end
+_G._rfo_cancel_downed = cancel_downed
 
 -- The server sent heal_fix / safe_respawn / respawn_here to this player. Not a net event: clients cannot trigger it.
-rfo.on_admin_revive(function(player_id)
+rfo.on_admin_revive(function(player_id, kind)
+    if kind == "safe_respawn" and _G._rfo_zone_moved then
+        -- Where that button puts them; their PvP area goes along, or it would bring them back.
+        local home = SAFE_LAND_SPAWNS[1]
+        _G._rfo_zone_moved(player_id, home.x, home.y, home.z)
+    end
     if cancel_downed(player_id) then
         rfo.log(string.format("[Event:AdminRevive] %s revived by admin action, respawn timer cancelled", pstate[player_id].name))
     end
@@ -391,29 +510,40 @@ rfo.on_net("events:player_arrested", function(player_id, player_name, payload)
     p.death_x = x
     p.death_y = y
     p.death_z = z
-    p.death_cause = "Police Arrest"
+    p.death_cause = "انتهت المطاردة"
     rfo.log(string.format("[Event:Arrest] %s busted by police -> Server holding 5.0s before respawn", player_name))
-    rfo.emit_client(player_id, "events:downed_ack", string.format("%d|Police Arrest", DOWNED_DURATION_MS))
-    rfo.emit_all_clients("events:killfeed", string.format("%s arrested by police! • 5s", player_name))
+    rfo.emit_client(player_id, "events:downed_ack", string.format("%d|%s", DOWNED_DURATION_MS, p.death_cause))
+    rfo.emit_all_clients("events:killfeed", string.format("%s مسكته الشرطة", player_name))
 end)
 
 -- Authoritative 10Hz Server Scheduler: Respawns downed players ONLY after 5.0 seconds!
 rfo.on_tick(function(now_ms)
+    if _G._rfo_tell then
+        _G._rfo_tell("*", "pvp", pvp_enabled and "1" or nil)
+        for id, p in pairs(pstate) do
+            _G._rfo_tell(id, "state", p.downed and "down" or nil)
+        end
+    end
     for id, p in pairs(pstate) do
         if p.downed and now_ms >= p.respawn_at then
             p.downed = false
             p.respawn_at = 0
+            p.safe_until = now_ms + SAFE_AFTER_SPAWN_MS
 
             local rx, ry, rz, spot_label
-            if p.death_z <= 0.8 or p.env_state == "water_entered" or p.env_state == "underwater" then
-                local sp = nearest_safe_land(p.death_x, p.death_y)
+            local zone = _G._rfo_zone_of and _G._rfo_zone_of(id)
+            local box = zone and zone.box
+            -- Back into the PvP area, whatever threw them out of it. The step beside the body must not cross its edge.
+            local left_zone = box and (p.death_x < box[1] or p.death_x > box[3] - 2 or p.death_y < box[2] or p.death_y > box[4] - 2)
+            if left_zone or p.death_z <= 0.8 or p.env_state == "water_entered" or p.env_state == "underwater" then
+                local sp = zone and zone.home or nearest_safe_land(p.death_x, p.death_y)
                 rx, ry, rz = sp.x, sp.y, sp.z
-                spot_label = sp.name
+                spot_label = zone and zone.name or sp.name
             else
                 rx = p.death_x + 1.2
                 ry = p.death_y + 1.2
                 rz = p.death_z + 0.85
-                spot_label = "Nearby Ground"
+                spot_label = "قريب من مكانك"
             end
 
             rfo.log(string.format(

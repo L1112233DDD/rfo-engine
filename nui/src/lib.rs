@@ -23,8 +23,10 @@ pub struct Page {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     Callback { id: u64, resource: String, name: String, body: String },
-    /// The host took the focus back: Escape was pressed and the page stayed open.
-    FocusLost { resource: String },
+    /// The host hid the page: Escape was pressed and it stayed open, or its process died.
+    Closed { resource: String },
+    /// The page crashed too often and is not loaded again.
+    Lost { resource: String },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -46,11 +48,13 @@ pub(crate) enum Cmd {
 pub struct Options {
     /// Browser profile; must be writable.
     pub data_dir: PathBuf,
-    /// Class of the game window. Any large window of this process is used when it is absent.
+    /// Class of the game window. The largest window of this process is used when it is empty or absent.
     pub game_class: &'static str,
     pub log: fn(&str),
     /// False only in the demo: the pages normally hide while another program is in front.
     pub only_in_front: bool,
+    /// True while something else has the screen, such as a loading screen: no page is shown then.
+    pub covered: fn() -> bool,
 }
 
 pub struct Nui {

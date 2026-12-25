@@ -1,8 +1,10 @@
 ﻿mod admin;
 mod db;
 mod guard;
+mod hub;
 mod info;
 mod kv;
+mod limits;
 mod lua_rt;
 mod web;
 
@@ -11,9 +13,10 @@ use anyhow::{Context, Result};
 use db::Database;
 use guard::{is_valid_scalar, is_valid_vec3, is_valid_velocity, MoveBudget};
 use kv::SyncKvStore;
+use limits::{Doorway, Place};
 use lua_rt::{DirectSenderMap, LuaRuntime, SyncLogQueue, SyncPlayerMap, SyncRoleMap, SyncTeleportGrace};
 use rfo_shared::{
-    decode, decode_udp_client, encode, encode_udp_pong, encode_udp_snapshot_chunks, now_ms,
+    cars, decode, decode_udp_client, encode, encode_udp_pong, encode_udp_snapshot_chunks, encode_udp_voice, now_ms,
     parse_addr, ClientMsg, EntityState, InputCmd, NetPlayer, PeerExtState, PlayerState,
     QuantizedState, ServerMsg, Snapshot, UdpClientMsg, Vec3, WorldEnvState, DEFAULT_SERVER_PORT,
     HEARTBEAT_SECS, MAX_PLAYERS, PROTOCOL_VERSION, SNAPSHOT_HISTORY, TICK_HZ, TIMEOUT_SECS,
@@ -36,10 +39,16 @@ type UdpTokenMap = Arc<StdMutex<HashMap<u128, (Uuid, IpAddr, Arc<AtomicU64>)>>>;
 
 /// Simultaneous TCP connections (players + pending handshakes).
 const MAX_CONNECTIONS: usize = MAX_PLAYERS * 2;
+/// Of these, from one address and not let in or answered yet. A full server still has room for others.
+const MAX_WAITING_PER_ADDRESS: usize = MAX_PLAYERS / 2;
 const MAX_FRAME_BYTES: usize = 1024 * 512;
+const MAX_CARS_AT_ONCE: usize = 64;
 const MAX_HELLO_BYTES: usize = 8 * 1024;
 const PAYLOAD_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP_TIMEOUT: Duration = Duration::from_secs(12);
+/// For a game to read why it is turned away.
+const LAST_WORDS_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone)]
 struct RateBucket {
@@ -88,6 +97,8 @@ struct Peer {
     last_udp_input_seq: u32,
     last_udp_ent_seq: HashMap<u64, u32>,
     state: PlayerState,
+    /// When `state` came. `last_seen_ms` is any sign of life.
+    state_ms: u64,
     last_seen_ms: u64,
     move_budget: MoveBudget,
     last_ac_log_ms: u64,
@@ -99,6 +110,7 @@ struct Peer {
     rl_action: RateBucket,
     rl_lua: RateBucket,
     rl_entity: RateBucket,
+    rl_voice: RateBucket,
 }
 type Peers = Arc<Mutex<HashMap<Uuid, Peer>>>;
 
@@ -125,8 +137,13 @@ struct World {
     snapshots: VecDeque<Snapshot>,
     world_env: WorldEnvState,
     env_authority: Option<Uuid>,
+    cars: cars::Cars,
 }
 type SharedWorld = Arc<Mutex<World>>;
+
+fn vehicles(news: &cars::News) -> Result<Vec<u8>> {
+    encode(&ServerMsg::LuaEvent { event: cars::EVENT.into(), payload: serde_json::to_string(news)? })
+}
 
 async fn restore_world_env(kv_store: &SyncKvStore, world: &SharedWorld) {
     let saved = kv_store.lock().ok().and_then(|kv| parse_persisted_world_env(kv.get("world:env")?));
@@ -142,7 +159,7 @@ async fn restore_world_env(kv_store: &SyncKvStore, world: &SharedWorld) {
 /// The database was down at startup. Logins stay refused until the saved state is installed and
 /// the resources that read it while loading have been reloaded.
 async fn load_kv_late(admin: &AdminState, world: &SharedWorld) -> Result<()> {
-    let rows = admin.db.retry_load_kv().await?;
+    let rows = admin.db.load_kv().await?;
     let count = rows.len();
     if let Ok(mut kv) = admin.kv_store.lock() {
         kv.hydrate(rows);
@@ -248,9 +265,9 @@ async fn main() -> Result<()> {
     let (tx, _rx) = broadcast::channel::<Vec<u8>>(1024);
     let (tx_snap, _rx_snap) = broadcast::channel::<Vec<u8>>(512);
 
-    let db = Database::connect_from_env().await;
+    let db = Database::from_env();
     let kv_store = SyncKvStore::default();
-    match db.load_all_kv().await {
+    match db.load_kv().await {
         Ok(rows) => {
             if let Ok(mut kv) = kv_store.lock() {
                 kv.hydrate(rows);
@@ -292,6 +309,7 @@ async fn main() -> Result<()> {
         lua_logs,
         kv_store,
         direct_txs,
+        hub: Default::default(),
         kicked: Arc::new(Mutex::new(HashMap::new())),
         teleport_grace,
         logs: Arc::new(Mutex::new(VecDeque::with_capacity(256))),
@@ -366,6 +384,7 @@ async fn main() -> Result<()> {
     });
 
     let conn_limiter = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let doorway = Doorway::new(MAX_WAITING_PER_ADDRESS);
     let mut shutdown = std::pin::pin!(shutdown_signal());
     loop {
         let accepted = tokio::select! {
@@ -380,6 +399,10 @@ async fn main() -> Result<()> {
                 continue;
             }
         };
+        let Some(place) = doorway.enter(peer_addr.ip()) else {
+            warn!("{MAX_WAITING_PER_ADDRESS} connections of one address are waiting, dropping {peer_addr}");
+            continue;
+        };
         let Ok(permit) = conn_limiter.clone().try_acquire_owned() else {
             warn!("connection cap {MAX_CONNECTIONS} reached, dropping {peer_addr}");
             continue;
@@ -392,7 +415,8 @@ async fn main() -> Result<()> {
         let udp_tokens = udp_tokens.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(e) = handle_client(socket, peer_addr, udp_port, peers, udp_tokens, admin, world, tx, tx_snap).await {
+            let session = handle_client(socket, peer_addr, place, udp_port, peers, udp_tokens, admin, world, tx, tx_snap);
+            if let Err(e) = session.await {
                 warn!("{peer_addr}: {e:#}");
             }
         });
@@ -404,6 +428,20 @@ async fn main() -> Result<()> {
         error!("kv writer failed: {e}");
     }
     Ok(())
+}
+
+/// Where a voice goes: everyone else the server can reach over UDP, or only those close by.
+fn voice_listeners(peers: &mut HashMap<Uuid, Peer>, from: Uuid, near: bool, now: u64) -> Vec<SocketAddr> {
+    let Some(speaker) = peers.get_mut(&from) else { return Vec::new() };
+    if !speaker.rl_voice.allow(now) {
+        return Vec::new();
+    }
+    let pos = speaker.state.pos;
+    peers
+        .values()
+        .filter(|p| p.id != from && guard::hears(near, pos, p.state.pos, p.udp_active_ms.load(Ordering::Relaxed), now))
+        .filter_map(|p| p.udp_addr)
+        .collect()
 }
 
 async fn run_udp_server(
@@ -429,7 +467,8 @@ async fn run_udp_server(
             UdpClientMsg::Ping { udp_token, .. }
             | UdpClientMsg::State { udp_token, .. }
             | UdpClientMsg::Input { udp_token, .. }
-            | UdpClientMsg::EntityUpdate { udp_token, .. } => *udp_token,
+            | UdpClientMsg::EntityUpdate { udp_token, .. }
+            | UdpClientMsg::Voice { udp_token, .. } => *udp_token,
         };
         let auth = udp_tokens.lock().ok().and_then(|m| m.get(&token).cloned());
         let Some((peer_id, peer_ip, active_atom)) = auth else {
@@ -480,6 +519,15 @@ async fn run_udp_server(
                 )
                 .await;
             }
+            UdpClientMsg::Voice { seq, near, data, .. } => {
+                let listeners = voice_listeners(&mut *peers.lock().await, peer_id, near, now);
+                if !listeners.is_empty() {
+                    let packet = encode_udp_voice(peer_id, seq, near, &data);
+                    for listener in listeners {
+                        let _ = udp_sock.send_to(&packet, listener).await;
+                    }
+                }
+            }
             UdpClientMsg::Input { cmd, .. } => {
                 apply_peer_input(peer_id, Some(src_addr), cmd, &peers).await;
             }
@@ -527,7 +575,7 @@ async fn tick_world(
     let mut udp_targets: Vec<SocketAddr> = Vec::new();
     let mut has_tcp_fallback_peers = false;
     let server_time_ms = now_ms();
-    let (players, peer_ids, in_map_peers) = {
+    let (mut players, peer_ids, in_map_peers) = {
         let mut map = peers.lock().await;
         admin.player_count.store(map.len(), Ordering::Relaxed);
         {
@@ -562,6 +610,7 @@ async fn tick_world(
                         name: v.name.clone(),
                         ip: v.addr.ip().to_string(),
                         role: v.role.clone(),
+                        token: v.auth_token.clone(),
                         state: v.state.clone(),
                     },
                 );
@@ -569,18 +618,22 @@ async fn tick_world(
         }
         let players: Vec<NetPlayer> = map
             .values()
-            .map(|p| NetPlayer {
-                id: p.id,
-                name: p.name.clone(),
-                q: QuantizedState::from_world(
-                    p.state.pos,
-                    p.state.heading,
-                    p.state.health,
-                    p.state.in_vehicle,
-                    p.state.aiming,
-                ),
-                last_input_seq: p.state.last_input_seq,
-                ext: p.state.ext.clone(),
+            .map(|p| {
+                let mut ext = p.state.ext.clone();
+                guard::hold_if_silent(&mut ext, p.state_ms, server_time_ms);
+                NetPlayer {
+                    id: p.id,
+                    name: p.name.clone(),
+                    q: QuantizedState::from_world(
+                        p.state.pos,
+                        p.state.heading,
+                        p.state.health,
+                        p.state.in_vehicle,
+                        p.state.aiming,
+                    ),
+                    last_input_seq: p.state.last_input_seq,
+                    ext,
+                }
             })
             .collect();
         let peer_ids: Vec<Uuid> = map.keys().copied().collect();
@@ -644,6 +697,17 @@ async fn tick_world(
                 w.entities.remove(&nid);
                 w.entity_last_ms.remove(&nid);
                 w.entity_dmg_guard_ms.remove(&nid);
+            }
+        }
+
+        for p in &mut players {
+            w.cars.tell(p.id, &mut p.ext, server_time_ms);
+        }
+        if tick % (TICK_HZ / 4) == 0 {
+            let near: Vec<Vec3> = in_map_peers.iter().map(|(_, pos)| *pos).collect();
+            let news = w.cars.tick(&near, server_time_ms);
+            if !news.is_empty() {
+                let _ = tx_ctrl.send(vehicles(&news)?);
             }
         }
 
@@ -747,6 +811,7 @@ async fn reap_stale(peers: &Peers, admin: &AdminState, tx: &Tx, udp_tokens: &Udp
 async fn handle_client(
     socket: TcpStream,
     addr: SocketAddr,
+    place: Place,
     udp_port: u16,
     peers: Peers,
     udp_tokens: UdpTokenMap,
@@ -761,17 +826,33 @@ async fn handle_client(
     let mut prefix = [0u8; 4];
     let first = tokio::time::timeout(Duration::from_secs(5), async {
         reader.read_exact(&mut prefix).await.context("read len")?;
-        // As a frame length this would be half a gigabyte, so no game client sends it.
-        if prefix == *info::HTTP_GET {
-            return Ok(None);
+        if let Some(post) = info::is_http(&prefix) {
+            return Ok(Err(post));
         }
-        read_payload(&mut reader, prefix, MAX_HELLO_BYTES).await.map(Some)
+        read_payload(&mut reader, prefix, MAX_HELLO_BYTES).await.map(Ok)
     })
     .await
     .context("hello handshake timeout")??;
-    let Some(first) = first else {
-        let players = peers.lock().await.values().map(|p| p.name.clone()).collect();
-        return info::serve(&mut reader, &mut socket, players, admin.started_at.elapsed()).await;
+    let first = match first {
+        Ok(first) => first,
+        Err(post) => {
+            let exchange = async {
+                let request = info::read_request(&mut reader, post).await?;
+                let body = match (post, request.path.as_str()) {
+                    (false, "/info.json") => {
+                        let players = peers.lock().await.values().map(|p| p.name.clone()).collect();
+                        let details = info::details(players, admin.started_at.elapsed(), hub::realm(&admin));
+                        Some(serde_json::to_string(&details)?)
+                    }
+                    (true, rfo_shared::hub::PATH) => {
+                        Some(serde_json::to_string(&admin.hub.answer(&request.body, addr.ip(), &admin).await)?)
+                    }
+                    _ => None,
+                };
+                info::reply(&mut socket, body).await
+            };
+            return tokio::time::timeout(HTTP_TIMEOUT, exchange).await.context("launcher request timeout")?;
+        }
     };
     info!("incoming {addr}");
     let (name, protocol, client_token) = match decode::<ClientMsg>(&first).context("invalid hello")? {
@@ -818,9 +899,10 @@ async fn handle_client(
     }
 
     // From here on `name` is the stored spelling: Lua keys saved state by it.
-    let (name, role) = match admin.db.authenticate(&name, &client_token, &ip_str).await {
+    let (name, role) = match admin.hub.authenticate(&name, &client_token, true, addr.ip(), &admin.db).await {
         Ok(p) => (sanitize_name(&p.name), p.role),
-        Err(deny_reason) => {
+        Err(denied) => {
+            let deny_reason = denied.reason();
             admin
                 .push_log(format!("[auth-block] Rejected '{name}' from {ip_str}: {deny_reason}"))
                 .await;
@@ -829,7 +911,7 @@ async fn handle_client(
                 write_frame(
                     &mut socket,
                     &encode(&ServerMsg::Rejected {
-                        reason: deny_reason.clone(),
+                        reason: deny_reason.into(),
                     })?,
                 ),
             )
@@ -891,7 +973,7 @@ async fn handle_client(
                     name: name.clone(),
                     addr,
                     role: role.clone(),
-                    auth_token: client_token,
+                    auth_token: client_token.clone(),
                     udp_token,
                     udp_addr: None,
                     udp_active_ms: udp_active_ms.clone(),
@@ -900,6 +982,7 @@ async fn handle_client(
                     last_udp_input_seq: 0,
                     last_udp_ent_seq: HashMap::new(),
                     state: st.clone(),
+                    state_ms: join_ms,
                     last_seen_ms: join_ms,
                     move_budget: MoveBudget::default(),
                     last_ac_log_ms: 0,
@@ -910,6 +993,7 @@ async fn handle_client(
                     rl_action: RateBucket::new(12.0, 4.0, join_ms),
                     rl_lua: RateBucket::new(60.0, 45.0, join_ms),
                     rl_entity: RateBucket::new(180.0, 240.0, join_ms),
+                    rl_voice: RateBucket::new(25.0, 55.0, join_ms),
                 },
             );
             admin.player_count.store(map.len(), Ordering::Relaxed);
@@ -929,6 +1013,7 @@ async fn handle_client(
                     name: name.clone(),
                     ip: ip_str.clone(),
                     role: role.clone(),
+                    token: client_token,
                     state: st,
                 },
             );
@@ -946,6 +1031,7 @@ async fn handle_client(
         .await;
         anyhow::bail!("rejected: {reason}");
     }
+    drop(place);
 
     let mut rx_ctrl = tx.subscribe();
     let mut rx_snap = tx_snap.subscribe();
@@ -961,6 +1047,7 @@ async fn handle_client(
         server_time_ms: now_ms(),
         udp_port,
         udp_token: format!("{udp_token:032x}"),
+        voice: true,
     };
     let session = async {
         write_frame(&mut socket, &encode(&welcome)?).await?;
@@ -968,6 +1055,8 @@ async fn handle_client(
         if let Some(resources) = admin.lua.client_resources() {
             write_frame(&mut socket, &encode(&resources)?).await?;
         }
+        let standing = world.lock().await.cars.whole();
+        write_frame(&mut socket, &vehicles(&standing)?).await?;
         let _ = tx.send(encode(&ServerMsg::PlayerJoined {
             id,
             name: name.clone(),
@@ -1073,6 +1162,16 @@ async fn handle_client(
     result
 }
 
+/// Ends a session with its reason. A game drops what it has not read once the connection is closed, so the server
+/// waits until the game has read the reason and closed it.
+async fn turn_away(socket: &mut OwnedWriteHalf, in_rx: &mut mpsc::Receiver<Result<Vec<u8>>>, reason: &str) {
+    let Ok(frame) = encode(&ServerMsg::Rejected { reason: reason.into() }) else { return };
+    if write_frame(socket, &frame).await.is_ok() {
+        let closed = async { while let Some(Ok(_)) = in_rx.recv().await {} };
+        let _ = tokio::time::timeout(LAST_WORDS_TIMEOUT, closed).await;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn client_loop(
     socket: &mut OwnedWriteHalf,
@@ -1089,18 +1188,27 @@ async fn client_loop(
     direct_rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
 ) -> Result<()> {
     let mut kick_check = tokio::time::interval(Duration::from_secs(1));
+    let mut warned_unreadable = false;
     loop {
         // Bind first so the `kicked` guard is not held across the socket write.
         let kicked = admin.kicked.lock().await.remove(&id);
         if let Some(reason) = kicked {
-            let _ = write_frame(socket, &encode(&ServerMsg::Rejected { reason: reason.clone() })?).await;
+            turn_away(socket, in_rx, &reason).await;
             anyhow::bail!("kicked: {reason}");
         }
         tokio::select! {
             _ = kick_check.tick() => {}
             frame = in_rx.recv() => {
                 let payload = frame.context("reader closed")??;
-                handle_msg(id, name, decode::<ClientMsg>(&payload).context("decode")?, peers, admin, world, tx, socket).await?;
+                match decode::<ClientMsg>(&payload) {
+                    Ok(msg) => handle_msg(id, name, msg, peers, admin, world, tx, socket).await?,
+                    // A number the game could not work out arrives as `null`: no reason to end the session.
+                    Err(e) if !warned_unreadable => {
+                        warned_unreadable = true;
+                        warn!("{name} ({id}): message not understood, skipped: {e:#}");
+                    }
+                    Err(_) => {}
+                }
             }
             d = direct_rx.recv() => {
                 match d {
@@ -1122,7 +1230,8 @@ async fn client_loop(
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         warn!("{name} ({id}) lagged ctrl channel by {skipped} frames");
-                        continue;
+                        let standing = world.lock().await.cars.whole();
+                        write_frame(socket, &vehicles(&standing)?).await?;
                     }
                     Err(broadcast::error::RecvError::Closed) => {
                         anyhow::bail!("broadcast closed");
@@ -1271,6 +1380,7 @@ async fn apply_peer_state(
             p.state.aiming = aiming;
             p.state.last_input_seq = seq;
             p.state.ext = ext;
+            p.state_ms = now;
         } else {
             return;
         }
@@ -1445,7 +1555,9 @@ async fn handle_msg(
             if clean.trim().is_empty() {
                 return Ok(());
             }
-            admin.db.record_chat(name, &clean).await;
+            // The line goes on at once: a database that does not answer holds up its own record only.
+            let (db, who, line) = (admin.db.clone(), name.to_string(), clean.clone());
+            tokio::spawn(async move { db.record_chat(&who, &line).await });
             admin.lua.on_chat(name, &clean);
             admin.push_log(format!("[chat] {name}: {clean}")).await;
             let _ = tx.send(encode(&ServerMsg::Chat {
@@ -1522,7 +1634,46 @@ async fn handle_msg(
             if grant_grace {
                 admin.grant_teleport_grace(id, 30_000);
             }
-            admin.lua.on_net_event(&id.to_string(), name, &clean_ev, &clean_pl);
+            match clean_ev.as_str() {
+                "phone:send" => {
+                    if !peers.lock().await.get_mut(&id).is_some_and(|p| p.rl_chat.allow(now)) {
+                        admin.send_event(id, "phone:refused", "too_many".into());
+                    } else {
+                        // On its own: without the database the answer takes seconds, and meanwhile nothing else,
+                        // neither a hit nor a respawn, would reach this game.
+                        let (admin, name) = (admin.clone(), name.to_string());
+                        tokio::spawn(async move {
+                            if let Some(why) = admin.hub.send_from_game(&name, &clean_pl, &admin).await {
+                                admin.send_event(id, "phone:refused", why.into());
+                            } else if let Some(news) = admin.hub.news_for_game(&name, &admin).await {
+                                admin.send_event(id, "phone:messages", news);
+                            }
+                        });
+                    }
+                }
+                "phone:news" => {
+                    if let Some(news) = admin.hub.news_for_game(name, admin).await {
+                        admin.send_event(id, "phone:messages", news);
+                    }
+                }
+                cars::EVENT => {
+                    // Not the shortened one: a look lists all parts of a vehicle.
+                    let Ok(said) = serde_json::from_str::<cars::News>(&payload) else { return Ok(()) };
+                    let Some(from) = peers.lock().await.get(&id).map(|p| p.state.pos) else { return Ok(()) };
+                    let mut w = world.lock().await;
+                    let told = said.left.into_iter().take(MAX_CARS_AT_ONCE);
+                    let (left, refused): (Vec<_>, Vec<_>) = told.partition(|l| w.cars.stand(id, from, l, now));
+                    let looks = said.looks.into_iter().take(MAX_CARS_AT_ONCE);
+                    let looks = looks.filter(|l| refused.iter().all(|r| r.id != l.id) && w.cars.dress(id, l, now)).collect();
+                    let forget = said.forget.into_iter().filter(|v| w.cars.gone(id, *v, now)).collect();
+                    let wrecks = said.wrecks.into_iter().filter(|v| w.cars.wreck(id, from, *v, now)).collect();
+                    let news = cars::News { by: id, left, forget, wrecks, looks, ..Default::default() };
+                    if !news.is_empty() {
+                        let _ = tx.send(vehicles(&news)?);
+                    }
+                }
+                _ => admin.lua.on_net_event(&id.to_string(), name, &clean_ev, &clean_pl),
+            }
         }
         ClientMsg::EntitySpawn {
             local_tag,
@@ -1672,7 +1823,7 @@ async fn handle_msg(
                     return Ok(());
                 }
             };
-            let is_melee = !attacker_in_veh && (weapon_hash == 0 || weapon_hash == 0xA271_9263);
+            let is_melee = !attacker_in_veh && rfo_shared::is_unarmed(weapon_hash);
             let max_range = if is_melee { 15.0 } else { 380.0 };
             let max_dmg = if is_melee { 90.0 } else { 500.0 };
 
@@ -1789,5 +1940,323 @@ fn sanitize_name(name: &str) -> String {
         "Player".into()
     } else {
         s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A server without a database, and one accepted connection for every `join`.
+    struct Rig {
+        listener: TcpListener,
+        admin: AdminState,
+        peers: Peers,
+        world: SharedWorld,
+        doorway: Doorway,
+        /// Of its own, and nothing is sent on it: a game here only reads when it waits for something, and with this
+        /// many snapshots its connection would soon be stuck.
+        snapshots: Tx,
+    }
+
+    impl Rig {
+        async fn new() -> Self {
+            Self {
+                listener: TcpListener::bind("127.0.0.1:0").await.unwrap(),
+                admin: AdminState::for_tests(),
+                peers: Default::default(),
+                world: Default::default(),
+                doorway: Doorway::new(MAX_WAITING_PER_ADDRESS),
+                snapshots: broadcast::channel(1).0,
+            }
+        }
+
+        async fn run_for(&self, ms: u64) {
+            let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let nobody = broadcast::channel(1).0;
+            for _ in 0..ms / 10 {
+                tick_world(&self.peers, &self.admin, &self.world, &self.admin.tx, &nobody, &udp).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        /// How the snapshot after the next tick shows the only player's vehicle.
+        async fn shown_vehicle(&self) -> (f32, Vec3, f32) {
+            self.run_for(10).await;
+            let world = self.world.lock().await;
+            let ext = &world.snapshots.back().unwrap().players[0].ext;
+            (ext.veh_pos.x, ext.vel, ext.veh_speed)
+        }
+
+        async fn join(&self, name: &str) -> (Game, Uuid) {
+            let mut game = Game { socket: TcpStream::connect(self.listener.local_addr().unwrap()).await.unwrap(), got: Vec::new() };
+            let (socket, addr) = self.listener.accept().await.unwrap();
+            let tx = self.admin.tx.clone();
+            let place = self.doorway.enter("203.0.113.9".parse().unwrap()).expect("no place left");
+            tokio::spawn(handle_client(
+                socket,
+                addr,
+                place,
+                0,
+                self.peers.clone(),
+                Default::default(),
+                self.admin.clone(),
+                self.world.clone(),
+                tx,
+                self.snapshots.clone(),
+            ));
+            game.send(&ClientMsg::Hello { protocol: PROTOCOL_VERSION, name: name.into(), build: String::new(), token: "t".into() }).await;
+            let ServerMsg::Welcome { id, .. } = game.next().await else { panic!("not let in") };
+            (game, id)
+        }
+    }
+
+    /// Reads like the bridge: everything that is there, and a closed connection ends it before the messages are looked at.
+    struct Game {
+        socket: TcpStream,
+        got: Vec<u8>,
+    }
+
+    impl Game {
+        async fn send(&mut self, msg: &ClientMsg) {
+            self.socket.write_all(&encode(msg).unwrap()).await.unwrap();
+        }
+
+        async fn next(&mut self) -> ServerMsg {
+            loop {
+                if let Some(len) = self.got.first_chunk::<4>().map(|len| 4 + u32::from_le_bytes(*len) as usize) {
+                    if self.got.len() >= len {
+                        let frame: Vec<u8> = self.got.drain(..len).collect();
+                        return decode(&frame[4..]).unwrap();
+                    }
+                }
+                self.socket.readable().await.unwrap();
+                loop {
+                    let mut chunk = [0u8; 4096];
+                    match self.socket.try_read(&mut chunk) {
+                        Ok(0) => panic!("the connection was closed before the message was read"),
+                        Ok(n) => self.got.extend_from_slice(&chunk[..n]),
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(e) => panic!("{e}"),
+                    }
+                }
+            }
+        }
+
+        async fn rejection(&mut self) -> String {
+            loop {
+                if let ServerMsg::Rejected { reason } = self.next().await {
+                    return reason;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_kicked_game_can_read_why() {
+        let rig = Rig::new().await;
+        let (mut game, id) = rig.join("Ali").await;
+        assert!(rig.admin.kick_by_id(id, "spam").await);
+        // The next frame of the game comes later than the server's answer.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(game.rejection().await, "spam");
+        drop(game);
+        for _ in 0..200 {
+            if rig.peers.lock().await.is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the player stayed after the game closed the connection");
+    }
+
+    /// At the wheel of vehicle `veh_id`.
+    fn driving(id: Uuid, veh_id: u64) -> ClientMsg {
+        let pos = Vec3 { x: 100.0, y: 200.0, z: 5.0 };
+        ClientMsg::State {
+            id,
+            ack_tick: 0,
+            seq: 1,
+            pos,
+            heading: 0.0,
+            health: 100.0,
+            in_vehicle: true,
+            aiming: false,
+            ext: PeerExtState { veh_id, veh_claim: 1, veh_model: 7, veh_seat: -1, veh_pos: pos, ..Default::default() },
+            env: None,
+        }
+    }
+
+    async fn vehicle_news(game: &mut Game) -> cars::News {
+        let news = async {
+            loop {
+                if let ServerMsg::LuaEvent { event, payload } = game.next().await {
+                    if event == cars::EVENT {
+                        return serde_json::from_str(&payload).unwrap();
+                    }
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), news).await.expect("no word about vehicles")
+    }
+
+    #[tokio::test]
+    async fn players_who_were_let_in_do_not_stand_in_the_doorway() {
+        let rig = Rig::new().await;
+        let mut games = Vec::new();
+        for i in 0..MAX_WAITING_PER_ADDRESS + 2 {
+            games.push(rig.join(&format!("n{i}")).await);
+        }
+        assert_eq!(rig.peers.lock().await.len(), games.len());
+        assert!(MAX_CONNECTIONS - MAX_PLAYERS > MAX_WAITING_PER_ADDRESS, "a full server still answers others");
+    }
+
+    #[tokio::test]
+    async fn a_car_stops_when_its_drivers_game_falls_silent() {
+        let rig = Rig::new().await;
+        let (mut ali, id) = rig.join("Ali").await;
+        let mut said = driving(id, 40);
+        let speed = Vec3 { x: 30.0, y: 0.0, z: 0.0 };
+        if let ClientMsg::State { ext, .. } = &mut said {
+            (ext.vel, ext.veh_speed) = (speed, 30.0);
+        }
+        ali.send(&said).await;
+        let moving = async { while rig.shown_vehicle().await != (100.0, speed, 30.0) {} };
+        tokio::time::timeout(Duration::from_secs(5), moving).await.expect("the car never moved");
+        // Still connected, but nothing new about the player.
+        for _ in 0..6 {
+            ali.send(&ClientMsg::Heartbeat { id, client_time_ms: 7 }).await;
+            rig.run_for(50).await;
+        }
+        assert_eq!(rig.shown_vehicle().await, (100.0, Vec3::default(), 0.0));
+    }
+
+    #[tokio::test]
+    async fn a_vehicle_left_behind_stays_for_everybody() {
+        let rig = Rig::new().await;
+        let (mut ali, ali_id) = rig.join("Ali").await;
+        let (mut sara, _) = rig.join("Sara").await;
+        assert_eq!(vehicle_news(&mut sara).await, cars::News { whole: true, ..Default::default() });
+        ali.send(&driving(ali_id, 40)).await;
+        rig.run_for(300).await;
+        ali.send(&driving(ali_id, 41)).await;
+        rig.run_for(1000).await;
+        let left: Vec<u64> = vehicle_news(&mut sara).await.left.iter().map(|l| l.id).collect();
+        assert_eq!(left, [40]);
+        // Also for whoever comes later, and until its last driver says that it is gone.
+        let (mut noor, noor_id) = rig.join("Noor").await;
+        let news = vehicle_news(&mut noor).await;
+        assert_eq!((news.whole, news.left[0].id, news.left[0].pos.x), (true, 40, 100.0));
+        let gone = |id| ClientMsg::LuaEvent { id, event: cars::EVENT.into(), payload: r#"{"forget":[40]}"#.into() };
+        noor.send(&gone(noor_id)).await;
+        rig.run_for(100).await;
+        assert_eq!(rig.world.lock().await.cars.left().len(), 1, "not hers to say");
+        ali.send(&gone(ali_id)).await;
+        assert_eq!(vehicle_news(&mut noor).await, cars::News { by: ali_id, forget: vec![40], ..Default::default() });
+        // He leaves the server: the other one stays as well.
+        drop(ali);
+        rig.run_for(1000).await;
+        assert_eq!(vehicle_news(&mut noor).await.left[0].id, 41);
+    }
+
+    #[tokio::test]
+    async fn a_vehicle_looks_the_same_to_everybody() {
+        let rig = Rig::new().await;
+        let (mut ali, ali_id) = rig.join("Ali").await;
+        let (mut sara, sara_id) = rig.join("Sara").await;
+        vehicle_news(&mut sara).await;
+        ali.send(&driving(ali_id, 40)).await;
+        rig.run_for(300).await;
+        // Longer than what scripts may send.
+        let parts: Vec<u32> = (0..250).map(|i| u32::MAX - i).collect();
+        let looks: Vec<_> = [40, 41].map(|id| cars::Look { id, parts: parts.clone(), plate: "SMSM".into(), dirt: 0.5 }).into();
+        let say = |id| {
+            let payload = serde_json::to_string(&cars::News { looks: looks.clone(), ..Default::default() }).unwrap();
+            assert!(payload.len() > 4096);
+            ClientMsg::LuaEvent { id, event: cars::EVENT.into(), payload }
+        };
+        ali.send(&say(ali_id)).await;
+        let news = vehicle_news(&mut sara).await;
+        assert_eq!((news.by, &news.looks), (ali_id, &looks));
+        sara.send(&say(sara_id)).await;
+        rig.run_for(100).await;
+        let (mut noor, _) = rig.join("Noor").await;
+        let mut known = vehicle_news(&mut noor).await.looks;
+        known.sort_by_key(|l| l.id);
+        assert_eq!(known, looks, "also for whoever comes later");
+    }
+
+    #[tokio::test]
+    async fn the_streets_of_one_game_are_everybodys() {
+        let rig = Rig::new().await;
+        let (mut ali, ali_id) = rig.join("Ali").await;
+        let (mut sara, _) = rig.join("Sara").await;
+        vehicle_news(&mut sara).await;
+        ali.send(&driving(ali_id, 40)).await;
+        rig.run_for(300).await;
+        let spot = |id, x| cars::Left {
+            id,
+            claim: 1,
+            model: 7,
+            pos: Vec3 { x, y: 230.0, z: 5.0 },
+            rot: Vec3::default(),
+            street: true,
+        };
+        let look = |id| cars::Look { id, parts: vec![1, 2], ..Default::default() };
+        // The second one stands in the first.
+        let said = cars::News {
+            left: vec![spot(50, 100.0), spot(51, 101.0)],
+            looks: vec![look(50), look(51)],
+            ..Default::default()
+        };
+        let payload = serde_json::to_string(&said).unwrap();
+        ali.send(&ClientMsg::LuaEvent { id: ali_id, event: cars::EVENT.into(), payload }).await;
+        let news = vehicle_news(&mut sara).await;
+        assert_eq!((news.left, news.looks), (vec![spot(50, 100.0)], vec![look(50)]));
+    }
+
+    #[tokio::test]
+    async fn the_older_of_two_sessions_is_told_about_the_newer() {
+        let rig = Rig::new().await;
+        let (mut old, _) = rig.join("Ali").await;
+        let (_new, id) = rig.join("ali").await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(old.rejection().await, "Reconnected from new session");
+        assert_eq!(rig.peers.lock().await.keys().copied().collect::<Vec<_>>(), [id]);
+    }
+
+    #[tokio::test]
+    async fn a_message_nobody_understands_does_not_end_the_session() {
+        let rig = Rig::new().await;
+        let (mut game, id) = rig.join("Ali").await;
+        let odd = br#"{"SomethingNew":{"x":null}}"#;
+        game.socket.write_all(&(odd.len() as u32).to_le_bytes()).await.unwrap();
+        game.socket.write_all(odd).await.unwrap();
+        game.send(&ClientMsg::Heartbeat { id, client_time_ms: 7 }).await;
+        loop {
+            if let ServerMsg::Pong { client_time_ms, .. } = game.next().await {
+                assert_eq!(client_time_ms, 7);
+                return;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_waiting_for_the_database_does_not_hold_up_the_game() {
+        let rig = Rig::new().await;
+        let (mut game, id) = rig.join("Ali").await;
+        let waiting = rig.admin.hub.busy().await;
+        game.send(&ClientMsg::LuaEvent { id, event: "phone:send".into(), payload: "\nhello".into() }).await;
+        game.send(&ClientMsg::Heartbeat { id, client_time_ms: 7 }).await;
+        let pong = async { while !matches!(game.next().await, ServerMsg::Pong { client_time_ms: 7, .. }) {} };
+        tokio::time::timeout(Duration::from_secs(2), pong).await.expect("the game got nothing while the message waited");
+        drop(waiting);
+        loop {
+            if let ServerMsg::LuaEvent { event, payload } = game.next().await {
+                assert_eq!(event, "phone:messages");
+                assert!(payload.ends_with("\thello"), "{payload}");
+                return;
+            }
+        }
     }
 }

@@ -39,6 +39,9 @@ local function valid_clothes(payload)
     return n >= 1 and n <= MAX_ITEMS and #body == n * 24
 end
 
+-- The character design keeps looks in the same form.
+_G._rfo_valid_clothes = valid_clothes
+
 local function kind_of(payload)
     if type(payload) ~= "string" then
         return nil

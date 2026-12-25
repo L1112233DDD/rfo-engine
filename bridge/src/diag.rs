@@ -164,6 +164,15 @@ impl Diag {
         for (id, p) in peers.iter_mut() {
             let extrap = if p.samples == 0 { 0 } else { p.extrapolated * 100 / p.samples };
             let spawns: Vec<String> = p.spawns.iter().map(|(k, v)| format!("{k}:{v}")).collect();
+            // The vehicles that stand somewhere are nobody's.
+            if id.is_nil() {
+                if p.veh_err_m.n > 0 || !spawns.is_empty() {
+                    let (err, n) = (p.veh_err_m.show(2), p.veh_err_m.n);
+                    out.push(format!("diag cars err_m={err}(n={n}) placed={} {}", p.veh_snaps, spawns.join(",")));
+                }
+                *p = Peer::default();
+                continue;
+            }
             out.push(format!(
                 "diag peer={:.8} rx={} udp={} tcp={} gap_max={} age_ms={} extrap={extrap}% off_ms={} rtt_ms={} tx={} ped_err_m={}(n={}) veh_err_m={}(n={}) snaps=ped:{},veh:{} tasks={} spawns={}",
                 id.simple().to_string(),

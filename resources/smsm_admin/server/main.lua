@@ -2,6 +2,15 @@
 -- SERVER-SIDE ONLY: Authoritative Admin Role Verification, Bring Player, Cash & Bank Economy Grants & Audit Log
 assert(rfo.side == "server", "smsm_admin/server/main.lua must run on server")
 
+-- 1250000 -> "$1,250,000"
+local function dollars(n)
+    local s, more = string.format("%d", n), 1
+    while more > 0 do
+        s, more = s:gsub("^(%d+)(%d%d%d)", "%1,%2")
+    end
+    return "$" .. s
+end
+
 rfo.log("Resource [smsm_admin] v3 loaded (Admin Guard + Bring Player + Cash/Bank Economy + PvP)")
 
 local function verify_is_admin(player_id)
@@ -67,6 +76,14 @@ rfo.on_net("smsm:bring_player", function(admin_id, admin_name, payload)
         return
     end
     local tname = tp.name
+    -- The area first: their game stops them at the edge of the one it knows.
+    if _G._rfo_zone_moved then
+        _G._rfo_zone_moved(target_id, ax + 1.8, ay + 1.8, az + 0.5)
+    end
+    -- Somebody who is down is up from now on, instead of being taken back to where they fell.
+    if _G._rfo_cancel_downed then
+        _G._rfo_cancel_downed(target_id)
+    end
     rfo.emit_client(
         target_id,
         "smsm:brought_by_admin",
@@ -74,6 +91,19 @@ rfo.on_net("smsm:bring_player", function(admin_id, admin_name, payload)
     )
     rfo.emit_client(admin_id, "smsm:toast", "تم جلب اللاعب إليك: " .. tname)
     rfo.log(string.format("[smsm_admin] Admin %s brought player %s to (%.1f, %.1f, %.1f)", admin_name, tname, ax, ay, az))
+end)
+
+-- An admin in PvP goes somewhere: they fight there from now on, as those do whom an admin brings.
+rfo.on_net("smsm:go", function(admin_id, _name, payload)
+    local p = split_pipe(payload)
+    local x, y, z = tonumber(p[1]), tonumber(p[2]), tonumber(p[3])
+    if not verify_is_admin(admin_id) or not (x and y and z) then
+        return
+    end
+    if _G._rfo_zone_moved then
+        _G._rfo_zone_moved(admin_id, x, y, z)
+    end
+    rfo.emit_client(admin_id, "smsm:go", string.format("%.2f|%.2f|%.2f", x, y, z))
 end)
 
 -- Admin Cash & Bank Economy Grant (self, target player, or ALL connected players + MariaDB persistence)
@@ -106,7 +136,7 @@ rfo.on_net("smsm:grant_money", function(admin_id, admin_name, payload)
             rfo.kv_set(kv_prefix .. pl.name, tostring(cur + amt))
             rfo.emit_client(pl.id, "smsm:receive_money", string.format("%s|%d|%s", kind, amt, admin_name))
         end
-        rfo.emit_client(admin_id, "smsm:toast", string.format("تم إعطاء +$%d %s لجميع اللاعبين (%d)", amt, kind_ar, count))
+        rfo.emit_client(admin_id, "smsm:toast", string.format("أعطيت كل اللاعبين (%d): %s %s", count, dollars(amt), kind_ar))
         rfo.log(string.format("[Economy] Admin %s granted +$%d %s to ALL %d player(s) (saved to MariaDB)", admin_name, amt, kind, count))
     else
         local tp = rfo.get_player(scope)
@@ -114,7 +144,7 @@ rfo.on_net("smsm:grant_money", function(admin_id, admin_name, payload)
             local cur = tonumber(rfo.kv_get(kv_prefix .. tp.name) or "0") or 0
             rfo.kv_set(kv_prefix .. tp.name, tostring(cur + amt))
             rfo.emit_client(scope, "smsm:receive_money", string.format("%s|%d|%s", kind, amt, admin_name))
-            rfo.emit_client(admin_id, "smsm:toast", string.format("تم إعطاء +$%d %s للاعب: %s", amt, kind_ar, tp.name))
+            rfo.emit_client(admin_id, "smsm:toast", string.format("أعطيت %s: %s %s", tp.name, dollars(amt), kind_ar))
             rfo.log(string.format("[Economy] Admin %s granted +$%d %s to %s (saved to MariaDB)", admin_name, amt, kind, tp.name))
         end
     end

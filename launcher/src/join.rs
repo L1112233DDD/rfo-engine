@@ -35,6 +35,22 @@ pub struct BridgeStatus {
     pub active: bool,
     /// Absent before 0.2.7.
     pub rejected: String,
+    /// `connecting`, `scripts`, `world`, `playing`, `lost` or `kicked`. Empty before 0.3.0.
+    pub phase: String,
+    /// The server the player picked inside the game, to be joined once it has closed. Empty: none.
+    pub next: String,
+}
+
+impl BridgeStatus {
+    /// In the world with the server's scripts. The character may have been there before the server was.
+    fn is_in(&self) -> bool {
+        self.connected && self.active && self.phase != "scripts"
+    }
+
+    /// The server's no is final: the bridge does not try again by itself. Before 0.3.0 it never said so.
+    fn turned_away(&self) -> bool {
+        self.phase == "kicked" || self.phase.is_empty() && !self.rejected.is_empty()
+    }
 }
 
 pub trait Rig {
@@ -45,6 +61,8 @@ pub trait Rig {
     /// VODKA's window, where the player presses Play. False when there is none to wait for.
     fn starter_open(&self) -> bool;
     fn bridge(&self) -> Option<BridgeStatus>;
+    /// The player pressed Cancel.
+    fn cancelled(&self) -> bool;
     /// Waits about a second. False when the player cancelled.
     fn wait(&self) -> bool;
     /// `slow` means the stage takes longer than it normally does.
@@ -74,6 +92,9 @@ pub fn run(rig: &mut dyn Rig) -> End {
 fn steps(rig: &mut dyn Rig) -> Result<End, Failure> {
     rig.report(Stage::Server, false);
     let live = rig.query();
+    if rig.cancelled() {
+        return Ok(End::Cancelled);
+    }
     if !live.online {
         return Err(Failure::new("E01", ""));
     }
@@ -91,6 +112,10 @@ fn steps(rig: &mut dyn Rig) -> Result<End, Failure> {
         return Err(Failure::new("E08", ""));
     }
     rig.install()?;
+    // The last moment to stop: from here on the game opens and joins.
+    if rig.cancelled() {
+        return Ok(End::Cancelled);
+    }
 
     rig.report(Stage::Game, false);
     rig.start()?;
@@ -111,8 +136,8 @@ fn steps(rig: &mut dyn Rig) -> Result<End, Failure> {
         waited = 0;
         loop {
             match rig.bridge() {
-                Some(b) if b.connected && b.active => break 'game,
-                Some(b) if !b.rejected.is_empty() => return Err(Failure::new("E10", b.rejected)),
+                Some(b) if b.is_in() => break 'game,
+                Some(b) if b.turned_away() => return Err(Failure::new("E10", b.rejected)),
                 answer => answered |= answer.is_some(),
             }
             if !rig.game_running() {
@@ -209,10 +234,13 @@ mod tests {
         fn bridge(&self) -> Option<BridgeStatus> {
             (self.bridge)(self.now.get())
         }
+        fn cancelled(&self) -> bool {
+            self.now.get() >= self.cancel_at
+        }
         fn wait(&self) -> bool {
             self.now.set(self.now.get() + 1);
             assert!(self.now.get() < 10_000, "never ends");
-            self.now.get() < self.cancel_at
+            !self.cancelled()
         }
         fn report(&self, stage: Stage, slow: bool) {
             self.seen.borrow_mut().push((stage, slow));
@@ -241,6 +269,49 @@ mod tests {
         let mut rig = Fake { bridge: loading, cancel_at: 60, ..Fake::default() };
         assert_eq!(run(&mut rig), End::Cancelled);
         assert_eq!(rig.seen.borrow().last(), Some(&(Stage::Connect, false)));
+    }
+
+    #[test]
+    fn a_join_cancelled_before_the_game_starts_does_not_start_it() {
+        for online in [true, false] {
+            let live = Live { online, ..Fake::default().live };
+            let mut rig = Fake { live, cancel_at: 0, ..Fake::default() };
+            assert_eq!(run(&mut rig), End::Cancelled);
+            assert!(rig.calls.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_character_without_the_servers_scripts_is_not_in_yet() {
+        // The server came up after the game had loaded, and the connection broke once while the scripts were sent.
+        let late: fn(u32) -> Option<BridgeStatus> = |t| {
+            let (phase, connected) = match t {
+                0..40 => ("connecting", false),
+                40..50 => ("scripts", true),
+                50..55 => ("lost", false),
+                55..60 => ("scripts", true),
+                _ => ("playing", true),
+            };
+            Some(BridgeStatus { connected, active: true, phase: phase.into(), ..Default::default() })
+        };
+        let mut rig = Fake { bridge: late, cancel_at: 60, ..Fake::default() };
+        assert_eq!(run(&mut rig), End::Cancelled);
+        assert_eq!(rig.seen.borrow().last(), Some(&(Stage::Connect, false)));
+        let mut rig = Fake { bridge: late, ..Fake::default() };
+        assert_eq!(run(&mut rig), End::Left);
+        assert_eq!(rig.seen.borrow()[4..], [(Stage::InGame, false)]);
+    }
+
+    #[test]
+    fn a_refusal_the_bridge_tries_again_after_does_not_end_the_join() {
+        let database_late: fn(u32) -> Option<BridgeStatus> = |t| {
+            Some(match t {
+                0..60 => BridgeStatus { phase: "connecting".into(), rejected: "not ready".into(), ..Default::default() },
+                _ => BridgeStatus { phase: "playing".into(), connected: true, active: true, ..Default::default() },
+            })
+        };
+        assert_eq!(run(&mut Fake { bridge: database_late, ..Fake::default() }), End::Left);
+        assert_eq!(code(&mut Fake { bridge: database_late, ends_at: 55, ..Fake::default() }), "E11");
     }
 
     #[test]
@@ -277,6 +348,9 @@ mod tests {
         let refused: fn(u32) -> Option<BridgeStatus> =
             |_| Some(BridgeStatus { rejected: "Banned: x".into(), ..Default::default() });
         assert_eq!(run(&mut Fake { bridge: refused, ..Fake::default() }), End::Failed(Failure::new("E10", "Banned: x")));
+        // It does not try again, so waiting on would never end.
+        let kicked: fn(u32) -> Option<BridgeStatus> = |_| Some(BridgeStatus { phase: "kicked".into(), ..Default::default() });
+        assert_eq!(code(&mut Fake { bridge: kicked, ends_at: u32::MAX, ..Fake::default() }), "E10");
         assert_eq!(run(&mut Fake { starts_at: 9_000, cancel_at: 50, ..Fake::default() }), End::Cancelled);
     }
 

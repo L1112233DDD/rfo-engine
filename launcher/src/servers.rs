@@ -1,8 +1,9 @@
 //! Server addresses, the saved list, and asking a server about itself.
 
 use anyhow::{Context, Result};
-use rfo_shared::{ServerDetails, DEFAULT_SERVER_PORT};
+use rfo_shared::{ServerDetails, ServerEntry, DEFAULT_SERVER_PORT};
 use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -11,9 +12,14 @@ pub const LINK_SCHEME: &str = "rfo";
 const HISTORY_LEN: usize = 20;
 const MAX_ENTRIES: usize = 100;
 const MAX_NAME: usize = 64;
+/// How many the game offers.
+const MAX_OFFERED: usize = 12;
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(2500);
 const ANSWER_TIMEOUT: Duration = Duration::from_millis(2500);
 const MAX_ANSWER: u64 = 64 * 1024;
+/// Signing in waits for the server's database.
+const POST_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_POST_ANSWER: u64 = 1024 * 1024;
 
 /// Accepts `host`, `host:port`, `connect host:port`, `rfo://host:port` and `rfo://connect/host:port`.
 /// Returns `host:port` in lower case, or `None` when it is no address.
@@ -165,6 +171,20 @@ impl Book {
         self.0.retain(|e| e.addr != addr);
     }
 
+    /// What the player can switch to inside the game: favourites, then the newest joined. The
+    /// server being joined is always one of them.
+    pub fn offered(&self, joined: &str) -> Vec<ServerEntry> {
+        let mut entries: Vec<&Entry> = self.0.iter().collect();
+        entries.sort_by_key(|e| (!e.favorite, Reverse(if e.favorite { 0 } else { e.last_joined })));
+        let shown = |addr: &str, name: &str| ServerEntry { name: if name.is_empty() { addr } else { name }.into(), addr: addr.into() };
+        let mut list: Vec<ServerEntry> = entries.iter().take(MAX_OFFERED).map(|e| shown(&e.addr, &e.name)).collect();
+        if !list.iter().any(|s| s.addr == joined) {
+            list.truncate(MAX_OFFERED - 1);
+            list.push(shown(joined, self.get(joined).map_or("", |e| &e.name)));
+        }
+        list
+    }
+
     pub fn last(&self) -> Option<&Entry> {
         self.0.iter().filter(|e| e.last_joined > 0).max_by_key(|e| e.last_joined).or_else(|| self.0.first())
     }
@@ -193,38 +213,64 @@ pub fn query(addr: &str) -> Live {
     Live { known: true, online: true, ping_ms, info: ask(stream, addr).ok() }
 }
 
-fn ask(mut stream: TcpStream, host: &str) -> Result<ServerDetails> {
-    stream.set_write_timeout(Some(ANSWER_TIMEOUT))?;
-    // In one piece: a server that answers after the first piece would reset the rest.
+fn ask(stream: TcpStream, host: &str) -> Result<ServerDetails> {
     let request = format!("GET /info.json HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
-    stream.write_all(request.as_bytes())?;
-    let deadline = Instant::now() + ANSWER_TIMEOUT;
+    parse_answer(&exchange(stream, request.as_bytes(), ANSWER_TIMEOUT, MAX_ANSWER)?)
+}
+
+/// The body of the answer to a `POST`.
+pub fn post(addr: &str, path: &str, body: &[u8]) -> Result<Vec<u8>> {
+    let stream = TcpStream::connect_timeout(&resolve(addr)?, CONNECT_TIMEOUT).context("connect")?;
+    let mut request = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    request.extend_from_slice(body);
+    let mut answer = exchange(stream, &request, POST_TIMEOUT, MAX_POST_ANSWER)?;
+    let at = body_at(&answer)?;
+    Ok(answer.split_off(at))
+}
+
+fn exchange(mut stream: TcpStream, request: &[u8], timeout: Duration, max: u64) -> Result<Vec<u8>> {
+    stream.set_write_timeout(Some(timeout))?;
+    // In one piece: a server that answers after the first piece would reset the rest.
+    stream.write_all(request)?;
+    let deadline = Instant::now() + timeout;
     let mut answer = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
         // A server that trickles bytes must not hold the refresh.
-        let left = deadline.checked_duration_since(Instant::now()).context("info answer timeout")?;
+        let left = deadline.checked_duration_since(Instant::now()).context("answer timeout")?;
         stream.set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
         let n = stream.read(&mut chunk)?;
         if n == 0 {
             break;
         }
         answer.extend_from_slice(&chunk[..n]);
-        anyhow::ensure!(answer.len() as u64 <= MAX_ANSWER, "info answer too large");
+        anyhow::ensure!(answer.len() as u64 <= max, "answer too large");
     }
-    parse_answer(&answer)
+    Ok(answer)
+}
+
+fn body_at(answer: &[u8]) -> Result<usize> {
+    let split = answer.windows(4).position(|w| w == b"\r\n\r\n").context("no answer")?;
+    anyhow::ensure!(answer.starts_with(b"HTTP/1.1 200 "), "refused");
+    Ok(split + 4)
 }
 
 fn parse_answer(answer: &[u8]) -> Result<ServerDetails> {
-    let split = answer.windows(4).position(|w| w == b"\r\n\r\n").context("no answer")?;
-    anyhow::ensure!(answer.starts_with(b"HTTP/1.1 200 "), "info refused");
-    let mut info: ServerDetails = serde_json::from_slice(&answer[split + 4..]).context("parse info")?;
+    let mut info: ServerDetails = serde_json::from_slice(&answer[body_at(answer)?..]).context("parse info")?;
     let cut = |s: &str, n: usize| -> String { s.trim().chars().filter(|c| !c.is_control()).take(n).collect() };
     info.name = cut(&info.name, MAX_NAME);
     info.description = cut(&info.description, 240);
     info.discord = cut(&info.discord, 120);
     info.version = cut(&info.version, 24);
+    info.accounts = cut(&info.accounts, 64);
     info.tags = info.tags.iter().take(8).map(|t| cut(t, 24)).collect();
+    info.title = cut(&info.title, 60);
+    info.tips = info.tips.iter().map(|t| cut(t, 140)).filter(|t| !t.is_empty()).take(6).collect();
+    info.colors = rfo_shared::screen_colors(info.colors.iter().map(String::as_str));
     info.players = info.players.iter().take(256).map(|p| cut(p, 32)).collect();
     Ok(info)
 }
@@ -282,6 +328,32 @@ mod tests {
     }
 
     #[test]
+    fn the_game_is_offered_favorites_first_and_always_the_joined_one() {
+        let mut book = Book::default();
+        for i in 0..8u64 {
+            book.joined(&format!("r{i}:1"), 100 + i);
+        }
+        book.save("fav1:1", "Mine", true);
+        book.save("fav2:1", "", true);
+        book.joined("fav2:1", 500);
+        book.learn_name("r7:1", "From server");
+        let addrs = |l: &[ServerEntry]| l.iter().map(|s| s.addr.clone()).collect::<Vec<_>>();
+        let list = book.offered("r7:1");
+        assert_eq!(addrs(&list), ["fav1:1", "fav2:1", "r7:1", "r6:1", "r5:1", "r4:1", "r3:1", "r2:1", "r1:1", "r0:1"]);
+        assert_eq!([&list[0].name, &list[1].name, &list[2].name], ["Mine", "fav2:1", "From server"]);
+
+        for i in 0..MAX_OFFERED {
+            book.save(&format!("f{i}:1"), "", true);
+        }
+        let list = book.offered("r7:1");
+        assert_eq!((list.len(), list[0].addr.as_str()), (MAX_OFFERED, "fav1:1"));
+        assert_eq!(list.last().unwrap(), &ServerEntry { name: "From server".into(), addr: "r7:1".into() });
+        let list = book.offered("new:1");
+        assert_eq!((list.len(), list.last().unwrap().name.as_str()), (MAX_OFFERED, "new:1"));
+        assert_eq!(Book::default().offered("new:1").len(), 1);
+    }
+
+    #[test]
     fn a_damaged_list_keeps_only_real_addresses() {
         let e = |addr: &str| Entry { addr: addr.into(), name: "x\u{7}y".into(), renamed: true, favorite: true, last_joined: 0 };
         let book = Book(vec![e("A.com:1"), e("a.com:1"), e("not an address")]).sanitized();
@@ -314,5 +386,28 @@ mod tests {
 
         let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
         assert!(!query(&free).online);
+    }
+
+    #[test]
+    fn the_look_a_server_sends_is_cut_to_plain_text_and_colours() {
+        let parse = |body: serde_json::Value| parse_answer(format!("HTTP/1.1 200 OK\r\n\r\n{body}").as_bytes()).unwrap();
+        let info = parse(serde_json::json!({
+            "title": format!(" a\nb\u{7}{}", "x".repeat(100)),
+            "tips": ["", " \t ", "ن".repeat(500), "2", "3", "4", "5", "6", "7"],
+            "colors": ["#0B2a3c", "red;background:url(//x)", "#ffe066", "#000000"],
+        }));
+        assert_eq!(info.title, format!("ab{}", "x".repeat(58)));
+        assert_eq!((info.tips.len(), info.tips[0].chars().count(), info.tips[5].as_str()), (6, 140, "6"));
+        assert_eq!(info.colors, ["#0B2a3c", "", "#ffe066"]);
+        // 0.2.9 sends none of them.
+        let old = parse(serde_json::json!({ "name": "Milan" }));
+        assert!(old.title.is_empty() && old.tips.is_empty() && old.colors.is_empty());
+    }
+
+    #[test]
+    fn a_post_returns_the_body_or_an_error() {
+        assert_eq!(post(&serve_once(b"HTTP/1.1 200 OK\r\n\r\n{\"a\":1}"), "/launcher", b"{}").unwrap(), b"{\"a\":1}");
+        assert!(post(&serve_once(b"HTTP/1.1 404 Not Found\r\n\r\n{}"), "/launcher", b"{}").is_err());
+        assert!(post(&serve_once(b""), "/launcher", b"{}").is_err());
     }
 }

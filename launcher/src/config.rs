@@ -5,6 +5,7 @@ use crate::update;
 use anyhow::{Context, Result};
 use rfo_shared::RfoConfig;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -27,19 +28,65 @@ pub fn load(path: &Path) -> Result<RfoConfig> {
     toml::from_str(&text).context("parse toml")
 }
 
-/// The launcher's own config, completed from the one installed with the mods, and whether that
-/// changed it. A config without a token takes the installed name and token: they belong together.
-pub fn adopt(own: Option<RfoConfig>, installed: Option<RfoConfig>) -> (RfoConfig, bool) {
-    match (own, installed) {
-        (Some(mut own), Some(i)) if own.player_token.trim().is_empty() && !i.player_token.trim().is_empty() => {
-            own.player_name = i.player_name;
-            own.player_token = i.player_token;
-            (own, true)
-        }
-        (Some(own), _) => (own, false),
-        (None, Some(i)) => (i, true),
-        (None, None) => (RfoConfig::default(), false),
+/// This computer's own name and token; they belong together. Kept apart from the configs written
+/// for the game, which may hold those of an account.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct Identity {
+    pub name: String,
+    pub token: String,
+}
+
+impl Identity {
+    pub fn of(cfg: &RfoConfig) -> Option<Self> {
+        let known = !cfg.player_token.trim().is_empty();
+        known.then(|| Self { name: cfg.player_name.clone(), token: cfg.player_token.clone() })
     }
+
+    fn give(self, cfg: &mut RfoConfig) {
+        (cfg.player_name, cfg.player_token) = (self.name, self.token);
+    }
+
+    pub fn load(path: &Path) -> Option<Self> {
+        let kept: Self = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+        (!kept.token.trim().is_empty()).then_some(kept)
+    }
+
+    /// Writes only what is new.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if Self::load(path).as_ref() == Some(self) {
+            return Ok(());
+        }
+        replace(path, &serde_json::to_vec_pretty(self).context("serialize identity")?)
+    }
+}
+
+/// The launcher's own config, completed from the kept identity and the config installed with the
+/// mods, and whether that changed it.
+pub fn adopt(own: Option<RfoConfig>, kept: Option<Identity>, installed: Option<RfoConfig>) -> (RfoConfig, bool) {
+    let kept = kept.or_else(|| installed.as_ref().and_then(Identity::of));
+    match (own, installed) {
+        (Some(own), _) if Identity::of(&own).is_some() => (own, false),
+        (own, installed) => {
+            let mut save = own.is_none() && installed.is_some();
+            let mut cfg = own.or(installed).unwrap_or_default();
+            cfg.servers.clear();
+            if let Some(kept) = kept {
+                kept.give(&mut cfg);
+                save = true;
+            }
+            (cfg, save)
+        }
+    }
+}
+
+/// Puts this computer's own name and token into a config written for the game, if there is one.
+pub fn disown(path: &Path, own: &RfoConfig) -> Result<()> {
+    let Ok(mut cfg) = load(path) else { return Ok(()) };
+    if let Some(own) = Identity::of(own).filter(|own| Identity::of(&cfg).as_ref() != Some(own)) {
+        own.give(&mut cfg);
+        save(path, &cfg)?;
+    }
+    Ok(())
 }
 
 /// The token proves ownership of the player name on the server, so losing it locks the player out.
@@ -69,6 +116,27 @@ pub fn save(path: &Path, cfg: &RfoConfig) -> Result<()> {
     replace(path, toml::to_string_pretty(cfg).context("serialize toml")?.as_bytes())
 }
 
+/// The account the player signed in to.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct Account {
+    pub addr: String,
+    pub name: String,
+    pub token: String,
+    /// The token was made from a password, so the player can sign in on another computer.
+    #[serde(default)]
+    pub password: bool,
+    /// What the server calls its accounts. Empty before 0.3.0, until the server has answered.
+    #[serde(default)]
+    pub realm: String,
+}
+
+/// Without the token, which must not reach a log.
+impl std::fmt::Debug for Account {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Account({} at {})", self.name, self.addr)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
@@ -82,9 +150,21 @@ pub struct Prefs {
     pub servers: Book,
     /// Names only: a friend counts as online while on one of the servers in `servers`.
     pub friends: Vec<String>,
+    pub account: Option<Account>,
+    /// When the newest message read in each conversation was sent; the key is a name in lower case.
+    pub read: BTreeMap<String, u64>,
+    /// See `host_realm`.
+    pub hosted: String,
+    /// See `lock_own`.
+    pub locked: Vec<String>,
 }
 
 const MAX_FRIENDS: usize = 100;
+const MAX_LOCKED: usize = 64;
+
+fn own_key(name: &str, realm: &str) -> String {
+    format!("{}\n{realm}", name.trim().to_lowercase())
+}
 
 impl Prefs {
     pub fn add_friend(&mut self, name: String) {
@@ -92,6 +172,37 @@ impl Prefs {
         if !known && self.friends.len() < MAX_FRIENDS {
             self.friends.push(name);
         }
+    }
+
+    /// What the server on this computer calls its accounts. Without a database it cannot keep that itself, and a
+    /// password would no longer give the same token after its next start.
+    pub fn host_realm(&mut self) -> String {
+        if self.hosted.is_empty() {
+            self.hosted = uuid::Uuid::new_v4().simple().to_string();
+        }
+        self.hosted.clone()
+    }
+
+    /// A name used on this computer has a password at the server that calls its accounts `realm`: only the password opens
+    /// the name there from now on, and the computer's own token is no longer sent for it.
+    pub fn lock_own(&mut self, name: &str, realm: &str) {
+        let key = own_key(name, realm);
+        if realm.is_empty() || self.locked.contains(&key) {
+            return;
+        }
+        if self.locked.len() >= MAX_LOCKED {
+            self.locked.remove(0);
+        }
+        self.locked.push(key);
+    }
+
+    pub fn unlock_own(&mut self, name: &str, realm: &str) {
+        let key = own_key(name, realm);
+        self.locked.retain(|k| *k != key);
+    }
+
+    pub fn own_is_locked(&self, name: &str, realm: &str) -> bool {
+        !realm.is_empty() && self.locked.contains(&own_key(name, realm))
     }
 }
 
@@ -105,6 +216,10 @@ impl Default for Prefs {
             links: true,
             servers: Book::default(),
             friends: Vec::new(),
+            account: None,
+            read: BTreeMap::new(),
+            hosted: String::new(),
+            locked: Vec::new(),
         }
     }
 }
@@ -133,6 +248,7 @@ pub fn load_prefs(path: &Path, server_addr: &str) -> Prefs {
                 prefs.theme = "dark".into();
             }
             prefs.friends.truncate(MAX_FRIENDS);
+            prefs.account = prefs.account.filter(|a| parse_target(&a.addr).is_some_and(|addr| addr == a.addr) && !a.token.is_empty());
             prefs
         }
         Err(_) => {
@@ -176,10 +292,51 @@ mod tests {
         let with = |name: &str, token: &str| RfoConfig { player_name: name.into(), player_token: token.into(), ..RfoConfig::default() };
         let who = |r: (RfoConfig, bool)| (r.0.player_name, r.0.player_token, r.1);
         let registered = || Some(with("A", "t1"));
-        assert_eq!(who(adopt(Some(with("Player", " ")), registered())), ("A".into(), "t1".into(), true));
-        assert_eq!(who(adopt(Some(with("B", "t2")), registered())), ("B".into(), "t2".into(), false));
-        assert_eq!(who(adopt(None, registered())), ("A".into(), "t1".into(), true));
-        assert_eq!(who(adopt(Some(with("B", "")), Some(with("A", "")))), ("B".into(), "".into(), false));
+        assert_eq!(who(adopt(Some(with("Player", " ")), None, registered())), ("A".into(), "t1".into(), true));
+        assert_eq!(who(adopt(Some(with("B", "t2")), None, registered())), ("B".into(), "t2".into(), false));
+        assert_eq!(who(adopt(None, None, registered())), ("A".into(), "t1".into(), true));
+        assert_eq!(who(adopt(Some(with("B", "")), None, Some(with("A", "")))), ("B".into(), "".into(), false));
+        assert_eq!(who(adopt(None, None, None)), ("Player".into(), "".into(), false));
+    }
+
+    #[test]
+    fn an_account_written_for_the_game_does_not_become_this_computers_identity() {
+        let dir = TempDir::new("identity");
+        let (kept, game) = (dir.0.join("player.json"), dir.0.join("mods").join("rfo.toml"));
+        assert!(Identity::load(&kept).is_none());
+        Identity::of(&config()).unwrap().save(&kept).unwrap();
+
+        let server = rfo_shared::ServerEntry { name: "One".into(), addr: "one.example:1".into() };
+        let borrowed = RfoConfig { player_name: "Friend".into(), player_token: "password-token".into(), servers: vec![server], ..config() };
+        save(&game, &borrowed).unwrap();
+        // The launcher in a fresh folder.
+        let (cfg, changed) = adopt(None, Identity::load(&kept), load(&game).ok());
+        assert_eq!((cfg.player_name.as_str(), cfg.player_token.as_str(), changed), ("Ali", "tok-123", true));
+        assert_eq!((cfg.game_root.as_str(), cfg.servers.len()), ("X:\\Custom", 0), "the rest comes from the installed one");
+        assert_eq!(adopt(Some(config()), Identity::of(&borrowed), None).0.player_name, "Ali");
+
+        // Signing out.
+        disown(&game, &config()).unwrap();
+        let left = load(&game).unwrap();
+        assert_eq!((left.player_name.as_str(), left.player_token.as_str(), left.servers.len()), ("Ali", "tok-123", 1));
+        disown(&dir.0.join("missing.toml"), &config()).unwrap();
+        assert_eq!(dir.names(), ["mods", "player.json"]);
+    }
+
+    #[test]
+    fn a_config_from_an_older_version_still_loads() {
+        let text = format!("suppress_ambient = true\n{}", toml::to_string(&RfoConfig::default()).unwrap());
+        assert!(toml::from_str::<RfoConfig>(&text).is_ok());
+    }
+
+    #[test]
+    fn the_server_on_this_computer_keeps_its_accounts() {
+        let mut prefs = Prefs::default();
+        let first = prefs.host_realm();
+        assert_eq!(first.len(), 32);
+        let mut later: Prefs = serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
+        assert_eq!(later.host_realm(), first);
+        assert_ne!(Prefs::default().host_realm(), first);
     }
 
     #[test]

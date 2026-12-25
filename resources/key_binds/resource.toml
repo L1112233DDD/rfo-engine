@@ -1,0 +1,4 @@
+name = "key_binds"
+description = "Changeable Shortcut Keys (kept per player on the server) + Page in the Pause Menu"
+server_scripts = ["server/main.lua"]
+client_scripts = ["client/keys.lua"]

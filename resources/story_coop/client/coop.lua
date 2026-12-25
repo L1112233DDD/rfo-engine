@@ -2,8 +2,8 @@
 -- CLIENT-SIDE ONLY: Safe Co-op Story Flow Sync, Mission Objective & Waypoint Blip, Clock/Weather Sync & Guest Save-Guard
 assert(rfo.side == "client", "story_coop/client/coop.lua must run on client")
 
-local VK_F6 = 0x75
-local prev_f6 = false
+rfo_ui.bind("coop", "مزامنة المهمة", 0x75) -- F6
+local prev_down = false
 local announced_ready = false
 
 local coop = {
@@ -109,8 +109,10 @@ local function take_earned_money(cur, now)
     return income - income_b, income_b
 end
 
-local function show_coop_toast(msg)
-    T.toast("coop", msg, "warn", 3800)
+-- `text` may have a second line.
+local function show_coop_toast(text, kind)
+    local msg, sub = text:match("^([^\n]*)\n?(.*)$")
+    T.toast("coop", msg, kind or "warn", 3800, sub ~= "" and sub or nil, "flag")
 end
 
 local function split_pipe(s)
@@ -203,7 +205,7 @@ rfo.on_net("coop:grant_shared_reward", function(payload)
         end
     end
 
-    show_coop_toast(string.format("مكافأة المهمة مع %s: +$%d كاش  •  +$%d بنك", leader, add_c, add_b))
+    show_coop_toast(string.format("مكافأة المهمة مع %s\n+$%d كاش • +$%d بنك", leader, add_c, add_b), "ok")
 end)
 
 rfo.on_net("coop:state", function(payload)
@@ -230,9 +232,9 @@ rfo.on_net("coop:state", function(payload)
     if coop.is_host and not was_host then
         -- Money received while a guest must not be reported as a fresh mission payout.
         reset_money_tracking()
-        show_coop_toast("أنت قائد طور القصة التعاوني — تقدمك ومهامك تُزامن لأصدقائك وتُحفظ في السيرفر")
+        show_coop_toast("أنت قائد القصة\nمهامك وتقدمك توصل لأصدقائك وتنحفظ")
     elseif (not coop.is_host) and was_host then
-        show_coop_toast("تم تفعيل حماية تخزينتك الشخصية ومزامنة القصة مع القائد: " .. coop.leader_name)
+        show_coop_toast("القصة مع القائد: " .. coop.leader_name .. "\nتخزينتك الخاصة محمية")
     end
 end)
 
@@ -259,7 +261,7 @@ rfo.on_net("coop:node_passed", function(payload)
         end
     end
 
-    show_coop_toast(string.format("تم إنجاز مرحلة قصة مع %s • المراحل المختومة: %d", leader, total_passed))
+    show_coop_toast(string.format("خلصتوا مرحلة مع %s\nالمراحل المختومة: %d", leader, total_passed), "ok")
 end)
 
 -- Explicit mission node + party position sync (F6 by Guest or F8 by Admin Leader)
@@ -277,7 +279,7 @@ rfo.on_net("coop:force_sync", function(payload)
 
     local st = game.state()
     if not st.valid or st.dead or st.downed then
-        show_coop_toast("انتظر انتهاء الإنعاش ثم اضغط F6 لمزامنة المهمة")
+        show_coop_toast("انتظر لين ترجع للعب\nبعدها اضغط " .. T.key_name("coop") .. " لمزامنة المهمة")
         return
     end
 
@@ -301,18 +303,18 @@ rfo.on_net("coop:force_sync", function(payload)
     -- 3. Sync active Story Flow Node safely (12s cooldown & skip if already on the exact same node!)
     if target_node ~= "" and story and story.run_flow then
         if has_local_node(target_node) then
-            show_coop_toast("أنت بالفعل على نفس مرحلة مهمة القائد: " .. leader)
+            show_coop_toast("أنت على نفس مرحلة القائد\n" .. leader)
         elseif now - last_flow_cmd_ms >= 12000 then
             last_flow_cmd_ms = now
             last_jumped_node = target_node
             local ok, res = story.run_flow("jump " .. target_node .. " flags=30 restart=0")
             rfo.log(string.format("[StoryCoop] Guest flow jump %s -> ok=%s (%s)", target_node, tostring(ok), tostring(res)))
-            show_coop_toast("تمت مزامنة مهمة القصة والانتقال مع القائد: " .. leader)
+            show_coop_toast("صرت مع القائد في مهمته\n" .. leader, "ok")
         else
-            show_coop_toast("تم الانتقال لموقع المهمة مع القائد: " .. leader)
+            show_coop_toast("انتقلت لمكان المهمة\nمع القائد: " .. leader, "ok")
         end
     else
-        show_coop_toast("تمت مزامنة موقعك وعالم القصة مع القائد: " .. leader)
+        show_coop_toast("صرت عند القائد\n" .. leader, "ok")
     end
 
     if obj ~= "" and story and story.set_objective then
@@ -407,29 +409,64 @@ local function maintain_guest_world(st, now)
     end
 end
 
-local function draw_coop_hud()
-    -- Docked under the player_radar card, which publishes where it ends.
-    local bx, bw = 0.775, 0.213
-    local by = (T.radar_bottom or 0.056) + 0.010
-    local rx = bx + bw - T.pad
+-- The last line, the key and the player's own save, is shown for a while when something about it is new, and with the
+-- pause menu.
+local FOOT_MS = 40000
+local foot_until, foot_about = 0, nil
 
-    T.panel(bx, by, bw, 0.108, C.warn)
-    local header = coop.is_host and "طور القصة • أنت القائد" or ("القائد: " .. T.clip(coop.leader_name, 20))
-    T.text(header, rx, by + 0.010, T.size.small, C.title, 2)
-    T.text(string.format("مختوم: %d", coop.passed_count), bx + T.pad, by + 0.010, T.size.tiny, C.muted, 0)
-
-    local obj_line = "تجول حر • بانتظار بدء مهمة"
-    if coop.objective ~= "" then
-        obj_line = "المهمة: " .. T.clip(coop.objective, 34)
-    elseif coop.primary_node ~= "" then
-        obj_line = "المرحلة: " .. coop.primary_node
+local function foot_shown(now)
+    local about = string.format("%s|%s|%s", coop.is_host, coop.leader_name, coop.objective ~= "")
+    if about ~= foot_about and T.visible() then
+        foot_until, foot_about = now + FOOT_MS, about
     end
-    T.text(obj_line, rx, by + 0.034, T.size.tiny, C.text, 2)
+    return T.pause_open or now < foot_until
+end
 
-    T.text(coop.is_host and "الحفظ التلقائي مفعل" or "حماية تخزينتك مفعلة",
-        rx, by + 0.056, T.size.tiny, coop.is_host and C.ok or C.info, 2)
-    T.hints({ coop.is_host and { "F8", "سحب الفريق" } or { "F6", "مزامنة المهمة" } },
-        bx + T.pad, by + 0.080, bw - 2 * T.pad, 1)
+-- The bridge keeps the story from saving while the player wears another body than its own two.
+local STORY_BODY = { ["0xFBF1DAE41545B75D"] = true, ["0x6B13B6B43F959856"] = true, ["0x0000000000000000"] = true }
+local function saving_is_held()
+    local worn = game.get_player_model and game.get_player_model() or ""
+    return worn ~= "" and not STORY_BODY[worn]
+end
+
+local function draw_coop_hud(now)
+    -- Docked under the list of friends (player_radar), which publishes where it ends.
+    local x, y, w = 0.780, (T.radar_bottom or 0.056) + 0.008, 0.206
+    local right, left = x + w - T.pad - 0.0125, x + T.pad
+    local foot_h = T.ease("coop/foot", foot_shown(now) and 0.030 or 0)
+    local h = 0.062 + foot_h
+
+    T.begin("coop", "right")
+    T.panel(x, y, w, h, nil, 0.024)
+    T.clip_in(x, y, w, h)
+    T.icon("flag", right + 0.0085, y, 0.036, 0.0160, C.title)
+    local passed = string.format("مختوم: %d", coop.passed_count)
+    T.label(passed, left, y, 0.036, T.size.tiny, C.muted, 0)
+    local leader = coop.is_host and "أنت قائد القصة" or coop.leader_name
+    if not coop.is_host and leader ~= "بانتظار القائد" then
+        leader = "القائد: " .. leader
+    end
+    T.label(T.fit(leader, right - left - 0.006 - T.width(passed, T.size.tiny), T.size.small), right, y, 0.036, T.size.small, C.title, 2)
+
+    local mission = "تجول حر • بانتظار بدء مهمة"
+    if coop.objective ~= "" then
+        mission = coop.objective
+    elseif coop.primary_node ~= "" then
+        mission = "المهمة جارية"
+    end
+    T.label(T.fit(mission, right - left, T.size.tiny), right, y + 0.033, 0.024, T.size.tiny, C.text, 2)
+
+    if foot_h > 0 then
+        T.hints({ coop.is_host and { T.key_name("admin"), "سحب الفريق" } or { T.key_name("coop"), "مزامنة المهمة" } },
+            left, y + 0.0625, w - 2 * T.pad, 1)
+        local held = coop.is_host and saving_is_held()
+        local color = held and C.warn or coop.is_host and C.ok or C.info
+        T.label(held and "الحفظ موقف مع هالشخصية" or coop.is_host and "تقدمك ينحفظ" or "تخزينتك محمية",
+            left + T.icon("shield", left + 0.0040, y + 0.0625, 0.0225, 0.0130, color) + 0.003, y + 0.0625, 0.0225, T.size.tiny, color, 0)
+    end
+    T.clip_out()
+    T.finish()
+    T.hud_bottom = y + h
 end
 
 rfo.on_tick(function()
@@ -439,6 +476,16 @@ rfo.on_tick(function()
     end
 
     local now = rfo.now_ms()
+    if _G._rfo_mode ~= "story" then
+        -- Still choosing, or in PvP: nothing done here belongs in the player's own story save.
+        if coop.is_host or announced_ready then
+            coop.is_host, announced_ready = false, false
+            coop.has_wp, coop.objective = false, ""
+            update_mission_blip()
+        end
+        update_save_guard(true, now)
+        return
+    end
     if not announced_ready and rfo.is_connected() then
         announced_ready = true
         rfo.emit_server("coop:client_ready", "")
@@ -453,12 +500,14 @@ rfo.on_tick(function()
 
     update_mission_blip()
 
-    draw_coop_hud()
+    if not T.arrival_open and T.page_open ~= "design" and T.page_open ~= "loadout" then
+        draw_coop_hud(now)
+    end
 
-    -- F6 quick Story Mission Sync hotkey for Guests (or status check for Host)
-    local f6_down = input.is_focused() and input.is_key_down(VK_F6)
-    if f6_down and not prev_f6 then
+    -- Quick Story Mission Sync hotkey for Guests (or status check for Host)
+    local down = input.is_focused() and input.is_key_down(T.key("coop"))
+    if down and not prev_down and not T.selector_open then
         rfo.emit_server("coop:guest_request_sync", "")
     end
-    prev_f6 = f6_down
+    prev_down = down
 end)

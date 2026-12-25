@@ -1,24 +1,44 @@
 <!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
 <style>
+/* The server's colours go into --sky, --glow and --sun only. Text never takes them, and stands on --ink. */
+:root{--ink:#120d1c;--text:#fff8ee;--soft:#e9cfc9;--dim:#a2949e;--gold:#ffd98a;
+--sky:#120d1c;--low:#3a1a3f;--high:#a33a4c;--glow:#f0915a;--sun:#ff7f5c;--sun-top:#ffd98a;--sun-end:#d9486a}
+.look{--low:color-mix(in srgb,var(--sky) 72%,var(--glow));--high:color-mix(in srgb,var(--sky) 30%,var(--glow));--sun-top:color-mix(in srgb,var(--sun) 68%,#fff);--sun-end:color-mix(in srgb,var(--sun) 72%,var(--glow))}
 *{box-sizing:border-box;margin:0}
-html,body{height:100%;overflow:hidden;background:#120d1c;color:#f6efe9;cursor:default;user-select:none;font-family:"Segoe UI",Tahoma,sans-serif}
-body{background:linear-gradient(#120d1c 0 30%,#3a1a3f 58%,#a33a4c 78%,#f0915a 92%)}
-.sun{position:absolute;left:50%;bottom:-6vh;width:52vh;height:52vh;margin-left:-26vh;border-radius:50%;background:linear-gradient(#ffd98a,#ff7f5c 62%,#d9486a);opacity:.9}
-svg{position:absolute;left:0;bottom:0;width:100%;height:34vh;fill:#120d1c}
-.mark{position:absolute;inset:0 0 24vh;display:grid;place-content:center;text-align:center;direction:ltr}
-h1{font:700 min(31vh,19vw)/.86 Bahnschrift,"Segoe UI Black",Impact,sans-serif;font-stretch:75%;letter-spacing:-.015em;color:#fff8ee;text-shadow:0 .035em 0 #120d1c}
-.mark p{margin-top:2.4vh;font:600 2.5vh Bahnschrift,"Segoe UI",sans-serif;letter-spacing:.62em;padding-left:.62em;color:#ffd98a}
-.foot{position:absolute;inset:auto 5vw 6vh;display:flex;justify-content:space-between;align-items:end;gap:4vw}
-.server{font-size:3.2vh;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:52vw;unicode-bidi:plaintext}
-.stage{margin-top:.5vh;font-size:2vh;color:#e9cfc9}
-.stage.on{font-size:2.6vh;font-weight:700;color:#ffd98a}
-.hint{font-size:1.75vh;color:#e9cfc9;text-align:end;max-width:34vw;line-height:1.6;opacity:0;transition:opacity .6s}
-.hint.on{opacity:1}
-.bar{position:absolute;inset:auto 0 0;height:.7vh;background:#2b1a33;overflow:hidden;direction:ltr}
-.bar i{display:block;width:28%;height:100%;background:linear-gradient(90deg,#d9486a,#ffd98a);animation:go 2.2s cubic-bezier(.6,.1,.4,.9) infinite}
-@keyframes go{from{transform:translateX(-100%)}to{transform:translateX(460%)}}
-@media(prefers-reduced-motion:reduce){.bar i{animation-duration:7s}}
+html,body{height:100%;overflow:hidden;background:var(--ink);color:var(--text);cursor:default;user-select:none;font-family:"Segoe UI",Tahoma,sans-serif}
+body{background:linear-gradient(var(--sky) 0 24%,var(--low) 50%,var(--high) 68%,var(--glow) 82%)}
+.sun{position:absolute;left:50%;bottom:0;width:52vh;height:52vh;margin-left:-26vh;border-radius:50%;background:linear-gradient(var(--sun-top),var(--sun) 62%,var(--sun-end));opacity:.9}
+svg{position:absolute;left:0;bottom:13vh;width:100%;height:34vh;fill:var(--ink)}
+.mark{position:absolute;inset:0 0 40vh;display:grid;place-content:center;justify-items:center;direction:ltr}
+h1{font:700 min(29vh,19vw)/.86 Bahnschrift,"Segoe UI Black",Impact,sans-serif;font-stretch:75%;letter-spacing:-.015em;color:var(--text);text-shadow:0 .035em 0 var(--ink)}
+.look h1{-webkit-text-stroke:.05em var(--ink);paint-order:stroke fill}
+.sub{margin-top:2vh;font:600 2.5vh Bahnschrift,"Segoe UI",sans-serif;letter-spacing:.62em;padding-left:.62em;color:var(--gold)}
+.look .sub{background:var(--ink);padding:.5vh .5em .5vh 1.12em}
+.title{margin-top:2vh;max-width:80vw;padding:.7vh 2.4vh 1vh;background:var(--ink);color:var(--gold);font-size:3vh;font-weight:600;line-height:1.5;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;unicode-bidi:plaintext}
+.ground{position:absolute;inset:auto 0 0;height:22vh;padding:0 5vw 3.2vh;background:var(--ink);display:flex;flex-direction:column;justify-content:space-between}
+.about{display:flex;justify-content:space-between;gap:5vw;min-height:0}
+.about>*{min-width:0;text-align:right}[dir=ltr] .about>*{text-align:left}
+.about>.tip{text-align:left}[dir=ltr] .about>.tip{text-align:right}
+.server{font-size:3.2vh;line-height:1.35;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:46vw;unicode-bidi:plaintext}
+.line,.tip{font-size:1.85vh;line-height:1.55;color:var(--soft);overflow:hidden;display:-webkit-box;-webkit-box-orient:vertical;unicode-bidi:plaintext;overflow-wrap:anywhere}
+.line{max-width:46vw;-webkit-line-clamp:3}
+.line.on{font-size:2.5vh;font-weight:700;color:var(--gold)}
+.tip{max-width:36vw;margin-top:.8vh;-webkit-line-clamp:4;align-self:start;opacity:0;transition:opacity .6s}
+.tip.on{opacity:1}
+ol{list-style:none;padding:0;display:grid;grid-template-columns:repeat(4,1fr);gap:1vw}
+li{font-size:1.85vh;line-height:1.5;color:var(--dim);display:flex;flex-wrap:wrap;column-gap:.5em;white-space:nowrap}
+li i{flex:0 0 100%;height:.7vh;margin-bottom:.8vh;background:#3b2f45;overflow:hidden;direction:ltr}
+li i::after{content:"";display:block;height:100%;width:0;background:var(--sun-top)}
+li.done{color:var(--soft)}li.done i::after{width:100%}
+li.done::after{content:"✓"}
+li.now{color:var(--text);font-weight:700}
+li.now i::after{width:34%;background:linear-gradient(90deg,var(--sun-end),var(--sun-top));animation:go 1.8s cubic-bezier(.6,.1,.4,.9) infinite}
+[dir=rtl] li.now i::after{background:linear-gradient(270deg,var(--sun-end),var(--sun-top));animation-direction:reverse}
+time:empty{display:none}
+time{color:var(--gold);direction:ltr;font-variant-numeric:tabular-nums}
+@keyframes go{from{transform:translateX(-100%)}to{transform:translateX(300%)}}
+@media(prefers-reduced-motion:reduce){li.now i::after{animation-duration:7s}}
 </style>
 <div class="sun"></div>
 <svg viewBox="0 0 1600 340" preserveAspectRatio="xMidYMax slice" aria-hidden="true">
@@ -26,16 +46,46 @@ h1{font:700 min(31vh,19vw)/.86 Bahnschrift,"Segoe UI Black",Impact,sans-serif;fo
 <g id="p"><path d="M318 340c8-70 6-120-8-176l10-3c18 58 22 112 16 179z"/><path d="M314 164c-34-26-70-24-98 4 32-12 62-12 98-4zm0 0c-46-6-74 16-86 52 24-26 50-42 86-52zm0 0c-14-36-44-54-82-48 34 8 58 22 82 48zm0 0c8-36 38-58 76-52-34 10-54 26-76 52zm0 0c38-20 74-12 96 20-30-16-60-22-96-20zm0 0c42 4 64 30 70 66-20-30-40-50-70-66z"/></g>
 <use href="#p" x="905"/><use href="#p" transform="translate(-100 88) scale(.74)"/><use href="#p" transform="translate(1140 62) scale(.82)"/>
 </svg>
-<div class="mark"><h1>SMSM</h1><p>LAUNCHER</p></div>
-<div class="foot"><div><div class="server" id="server"></div><div class="stage" id="stage"></div></div><div class="hint" id="hint"></div></div>
-<div class="bar"><i></i></div>
+<div class="mark"><h1>SMSM</h1><p class="sub" id="sub">LAUNCHER</p><p class="title" id="title" hidden></p></div>
+<div class="ground">
+<div class="about"><div><div class="server" id="server"></div><div class="line" id="line"></div></div><div class="tip" id="tip"></div></div>
+<ol id="steps"></ol>
+</div>
 <script>
-const T={ar:{game:"نشغّل اللعبة",connect:"نجهّز العالم",in_game:"أهلاً بك",held_up:"اللعبة تنتظرك: اضغط على هذه الشاشة ليكمل التحميل",hint:"أول تشغيل بعد التحديث يأخذ وقت أطول. اضغط Esc لو تبي تشوف شاشة اللعبة."},
-en:{game:"Starting the game",connect:"Preparing the world",in_game:"Welcome",held_up:"The game is waiting for you: click this screen to go on",hint:"The first start after an update takes longer. Press Esc to see the game's own screen."}};
-const $=id=>document.getElementById(id);let timer;
-chrome.webview.addEventListener("message",e=>{const m=e.data,l=(m.lang||navigator.language).startsWith("ar")?"ar":"en";
-document.documentElement.lang=l;document.documentElement.dir=l==="ar"?"rtl":"ltr";
-$("server").textContent=m.server;$("stage").textContent=T[l][m.held_up?"held_up":m.stage]||"";$("stage").classList.toggle("on",!!m.held_up);$("hint").textContent=T[l].hint;
-timer??=setTimeout(()=>$("hint").classList.add("on"),60000)});
+const T={ar:{steps:["فتح اللعبة","الاتصال بالسيرفر","تحميل السكربتات","دخول العالم"],in_game:"أهلاً بك",held_up:"اللعبة تنتظرك: اضغط على هذه الشاشة ليكمل التحميل",hint:"أول تشغيل بعد التحديث يأخذ وقت أطول. اضغط Esc لو تبي تشوف شاشة اللعبة."},
+en:{steps:["Opening the game","Connecting to the server","Loading the scripts","Entering the world"],in_game:"Welcome",held_up:"The game is waiting for you: click this screen to go on",hint:"The first start after an update takes longer. Press Esc to see the game's own screen."}};
+const $=id=>document.getElementById(id),root=document.documentElement;
+let l="ar",tips=[],late=false,at=-1,started;
+for(let n=0;n<4;n++){const li=document.createElement("li");li.append(document.createElement("i"),document.createElement("span"),document.createElement("time"));$("steps").append(li)}
+/* The server's tips one after another, and after a minute our own hint among them. */
+function turn(){
+  const all=late?[...tips,T[l].hint]:tips,e=$("tip");
+  if(!all.length)return;
+  at=(at+1)%all.length;
+  const text=all[at];
+  if(e.textContent===text)return;
+  const show=()=>{e.textContent=text;e.classList.add("on")};
+  if(!e.classList.contains("on"))return show();
+  e.classList.remove("on");setTimeout(show,600);
+}
+function begin(){
+  turn();setInterval(turn,9000);
+  setTimeout(()=>{late=true;at=tips.length-1;turn()},60000);
+  return true;
+}
+const clock=s=>`${Math.floor(s/60)}:${String(s%60).padStart(2,"0")}`;
+chrome.webview.addEventListener("message",e=>{const m=e.data,k=m.look||{},colors=k.colors||[];l=(m.lang||navigator.language).startsWith("ar")?"ar":"en";
+root.lang=l;root.dir=l==="ar"?"rtl":"ltr";
+["--sky","--glow","--sun"].forEach((v,i)=>colors[i]?root.style.setProperty(v,colors[i]):root.style.removeProperty(v));
+root.classList.toggle("look",colors.length>0);
+$("title").textContent=k.title||"";$("title").hidden=!k.title;$("sub").hidden=!!k.title;
+$("server").textContent=k.name||m.server;
+const done=m.step>3,big=m.held_up||done;
+$("line").textContent=m.held_up?T[l].held_up:done?T[l].in_game:k.description||"";$("line").classList.toggle("on",big);
+[...$("steps").children].forEach((li,i)=>{li.className=i<m.step?"done":i===m.step?"now":"";
+li.children[1].textContent=T[l].steps[i];li.children[2].textContent=i===m.step&&m.secs?clock(m.secs):""});
+tips=k.tips||[];
+/* The window is shown when this is on the page, so nobody sees it change. */
+if(!started){started=begin();requestAnimationFrame(()=>requestAnimationFrame(()=>chrome.webview.postMessage("painted")))}});
 chrome.webview.postMessage("ready");
 </script></html>

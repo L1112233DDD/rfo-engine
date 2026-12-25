@@ -6,6 +6,7 @@
 //! Handles returned by `outfitSave` exist only inside the process that made them and must never
 //! be sent. Only ids from the game's own outfit data mean the same thing on every machine.
 
+use std::collections::VecDeque;
 use uuid::Uuid;
 
 /// Client to server: `1|<model hex16>|<outfit hex8>`. Server to client: `<sender uuid>|` + that.
@@ -190,6 +191,72 @@ pub fn dress_plan(have: &[Item], want: &[Item], complete: bool, keep: impl Fn(u3
     (remove, add)
 }
 
+/// [`dress_plan`] for a list that may hold pieces this machine cannot show. `here` answers with the piece as it can be
+/// shown, or `None`: that one is left out, and what the ped wears in its place stays.
+pub fn dress_as(
+    have: &[Item],
+    want: &[Item],
+    complete: bool,
+    keep: impl Fn(u32) -> bool,
+    here: impl Fn(&Item) -> Option<Item>,
+) -> (Vec<u32>, Vec<Item>) {
+    let shown: Vec<Item> = want.iter().filter_map(&here).collect();
+    let missing = |cat: u32| want.iter().any(|w| w.cat == cat && !shown.iter().any(|s| s.item == w.item));
+    dress_plan(have, &shown, complete, |cat| keep(cat) || missing(cat))
+}
+
+/// One change of clothes waiting for the dressing fiber.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DressJob {
+    pub ped: [u64; 2],
+    pub remove: Vec<u32>,
+    pub add: Vec<Item>,
+}
+
+/// Changes not started yet, at most one per ped, and the ped being dressed.
+pub struct DressQueue {
+    jobs: VecDeque<DressJob>,
+    dressing: Option<[u64; 2]>,
+}
+
+impl DressQueue {
+    pub const fn new() -> Self {
+        Self { jobs: VecDeque::new(), dressing: None }
+    }
+
+    /// Adds a change that was planned as if everything queued before it had been put on. `first`: ahead of the other
+    /// peds, for the player, who is waiting for it.
+    pub fn push(&mut self, ped: [u64; 2], remove: &[u32], add: &[Item], first: bool) {
+        let Some(job) = self.jobs.iter_mut().find(|j| j.ped == ped) else {
+            let job = DressJob { ped, remove: remove.to_vec(), add: add.to_vec() };
+            if first {
+                self.jobs.push_front(job);
+            } else {
+                self.jobs.push_back(job);
+            }
+            return;
+        };
+        job.add.retain(|a| !remove.contains(&a.item) && !add.iter().any(|b| b.item == a.item));
+        job.add.extend_from_slice(add);
+        // What was queued may already be on the ped from the change before, so it is taken out all the same.
+        job.remove.extend(remove.iter().filter(|r| !job.remove.contains(r)).copied().collect::<Vec<_>>());
+    }
+
+    pub fn start(&mut self) -> Option<DressJob> {
+        let job = self.jobs.pop_front()?;
+        self.dressing = Some(job.ped);
+        Some(job)
+    }
+
+    pub fn finish(&mut self) {
+        self.dressing = None;
+    }
+
+    pub fn busy(&self, ped: [u64; 2]) -> bool {
+        self.dressing == Some(ped) || self.jobs.iter().any(|j| j.ped == ped)
+    }
+}
+
 /// What has been tried on one replica ped.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ApplyState {
@@ -233,6 +300,45 @@ mod tests {
     use super::*;
 
     const LUCIA: u64 = 0x6B13_B6B4_3F95_9856;
+
+    #[test]
+    fn waiting_changes_of_one_ped_become_one() {
+        let it = |item, var| Item { item, var, cat: 1 };
+        let (me, friend) = ([1, 0], [2, 0]);
+        let mut q = DressQueue::new();
+        q.push(me, &[10], &[it(11, 1)], false);
+        q.push(friend, &[10], &[], false);
+        q.push(me, &[11], &[it(12, 1), it(13, 1)], false);
+        q.push(me, &[13], &[it(13, 2)], false);
+        let job = q.start().unwrap();
+        assert_eq!(job, DressJob { ped: me, remove: vec![10, 11, 13], add: vec![it(12, 1), it(13, 2)] });
+        // one that arrives while its ped is being dressed waits for its own turn
+        assert!(q.busy(me) && q.busy(friend));
+        q.push(me, &[12], &[], false);
+        q.finish();
+        assert_eq!(q.start().unwrap().ped, friend);
+        q.finish();
+        assert!(!q.busy(friend) && q.busy(me));
+        assert_eq!(q.start().unwrap().remove, [12]);
+        q.finish();
+        assert!(!q.busy(me) && q.start().is_none());
+    }
+
+    #[test]
+    fn the_players_own_change_does_not_wait_behind_the_friends() {
+        let (me, friends) = ([1, 0], [[2, 0], [3, 0], [4, 0]]);
+        let mut q = DressQueue::new();
+        for f in friends {
+            q.push(f, &[10], &[], false);
+        }
+        assert_eq!(q.start().unwrap().ped, friends[0]);
+        q.push(me, &[10], &[], true);
+        q.push(me, &[11], &[], true);
+        q.finish();
+        assert_eq!(q.start().unwrap(), DressJob { ped: me, remove: vec![10, 11], add: vec![] });
+        q.finish();
+        assert_eq!([q.start().unwrap().ped, q.start().unwrap().ped], [friends[1], friends[2]]);
+    }
 
     #[test]
     fn payload_round_trip() {
@@ -406,6 +512,23 @@ mod dress_tests {
         let (remove, add) = dress_plan(&have, &want, true, |c| c == 500);
         assert_eq!(remove, vec![2, 3, 4]);
         assert_eq!(add, vec![it(9, 10, 200), it(3, 11, 300)]);
+    }
+
+    #[test]
+    fn a_piece_that_cannot_be_shown_leaves_what_is_there() {
+        // the friend wears a shirt nobody has here (3), trousers in a colour nobody has here (4) and no hat (6)
+        let have = [it(1, 10, 100), it(2, 10, 200), it(6, 10, 600)];
+        let want = [it(3, 10, 100), it(4, 99, 200)];
+        let here = |i: &Item| (i.item != 3).then_some(Item { var: 10, ..*i });
+        assert_eq!(dress_as(&have, &want, true, |_| false, here), (vec![2, 6], vec![it(4, 10, 200)]));
+        // once it is on, there is nothing more to ask for
+        assert_eq!(dress_as(&[it(1, 10, 100), it(4, 10, 200)], &want, true, |_| false, here), (vec![], vec![]));
+        // two pieces in one place: the one that can be shown takes the place of both
+        let have = [it(1, 10, 100), it(2, 10, 100)];
+        assert_eq!(
+            dress_as(&have, &[it(3, 10, 100), it(5, 10, 100)], true, |_| false, here),
+            (vec![1, 2], vec![it(5, 10, 100)])
+        );
     }
 
     #[test]

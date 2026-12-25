@@ -2,6 +2,9 @@
 use std::net::SocketAddr;
 use uuid::Uuid;
 
+pub mod cars;
+pub mod hub;
+
 /// Values extracted from D:\63ahg-rflop (scanned 2026-12-21).
 pub mod extracted {
     pub const GAME_ROOT: &str = r"D:\63ahg-rflop\Game";
@@ -70,14 +73,16 @@ pub struct RfoConfig {
     pub player_token: String,
     pub auto_inject_bridge: bool,
     pub extra_dlls: Vec<String>,
-    /// No ambient traffic or pedestrians while connected, so every player sees the same streets.
-    #[serde(default = "default_true")]
-    pub suppress_ambient: bool,
+    /// The launcher's saved servers, offered inside the game. Written when it starts the game.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub servers: Vec<ServerEntry>,
     /// Reads and replicates worn items through game functions verified for build 1794606036.
     #[serde(default = "default_true")]
     pub sync_clothing: bool,
 }
 fn default_true() -> bool { true }
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ServerEntry { pub name: String, pub addr: String }
 impl Default for RfoConfig {
     fn default() -> Self {
         Self {
@@ -94,7 +99,7 @@ impl Default for RfoConfig {
             player_token: String::new(),
             auto_inject_bridge: true,
             extra_dlls: vec![extracted::ODEN_MODMENU_GAME.into()],
-            suppress_ambient: true,
+            servers: Vec::new(),
             sync_clothing: true,
         }
     }
@@ -160,7 +165,7 @@ pub struct PeerExtState {
     #[serde(default)]
     pub move_mode: u8, // 0=idle, 1=walk, 2=run, 3=sprint, 4=swim
     #[serde(default)]
-    pub action_flags: u16, // 1=jump,2=climb,4=duck,8=aim,16=shoot,32=reload,64=melee,128=ragdoll,256=downed,512=scenario
+    pub action_flags: u16, // 1=jump,2=climb,4=duck,8=aim,16=shoot,32=reload,64=melee,128=ragdoll,256=downed,512=scenario,1024=dodge
     #[serde(default)]
     pub scenario_hash: u32,
     #[serde(default)]
@@ -179,6 +184,12 @@ pub struct PeerExtState {
     pub ping_ms: u32,
     #[serde(default)]
     pub vel: Vec3,
+    /// The same number for this vehicle in every player's game; 0 from versions that do not number them.
+    #[serde(default)]
+    pub veh_id: u64,
+    /// Grows each time somebody else takes the wheel. 0 from somebody who rides in another player's vehicle.
+    #[serde(default)]
+    pub veh_claim: u32,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
@@ -303,6 +314,15 @@ pub struct InputCmd {
 }
 
 pub const LOCAL_IPC_PORT: u16 = 30125;
+/// Bare hands: joaat("weaponspec_unarmed_default"), "Unarmed" in the game's names; the wire also uses 0.
+/// [rfo-dump/lists/names.json, shared.cs:995722 | build 1794606036]
+pub const UNARMED: u32 = 0x5595_784F;
+
+/// Bridges up to 0.2.9 also sent GTA V's number for it.
+pub fn is_unarmed(weapon: u32) -> bool {
+    matches!(weapon, 0 | UNARMED | 0xA271_9263)
+}
+
 pub const CATALOG_JSON: &str = include_str!("../catalog.json");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -469,6 +489,9 @@ pub enum ServerMsg {
         udp_port: u16,
         #[serde(default)]
         udp_token: String,
+        /// The server passes voices on.
+        #[serde(default)]
+        voice: bool,
     },
     Rejected { reason: String },
     Snapshot(Snapshot),
@@ -514,6 +537,25 @@ pub struct ServerDetails {
     pub players: Vec<String>,
     pub max_players: usize,
     pub uptime_secs: u64,
+    /// Names this server's accounts, and is mixed into their passwords. Empty when launchers cannot sign in.
+    pub accounts: String,
+    /// A line for the loading screen, with the tips and the colours below. All empty before 0.3.0.
+    pub title: String,
+    pub tips: Vec<String>,
+    /// See `screen_colors`.
+    pub colors: Vec<String>,
+}
+
+/// The sky, the horizon and the sun of the loading screen as `#RRGGBB`. An empty one, like one that
+/// is missing at the end, means the launcher's own; anything else an operator writes becomes empty.
+pub fn screen_colors<'a>(given: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let is_color = |c: &str| c.strip_prefix('#').is_some_and(|h| h.len() == 6 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+    let mut colors: Vec<String> =
+        given.take(3).map(|c| if is_color(c.trim()) { c.trim().to_string() } else { String::new() }).collect();
+    while colors.last().is_some_and(String::is_empty) {
+        colors.pop();
+    }
+    colors
 }
 
 pub fn encode<T: Serialize>(msg: &T) -> anyhow::Result<Vec<u8>> {
@@ -578,10 +620,27 @@ pub enum UdpClientMsg {
         action_flags: u16,
         target_peer: Option<Uuid>,
     },
+    /// 20 ms of speech, compressed by the bridge. The server only passes it on.
+    Voice {
+        udp_token: u128,
+        seq: u16,
+        near: bool,
+        data: Vec<u8>,
+    },
 }
+
+/// How far a voice carries that is only meant for players nearby.
+pub const VOICE_NEAR_M: f32 = 50.0;
+const VOICE_MAX_BYTES: usize = 200;
 
 #[derive(Debug, Clone)]
 pub enum UdpServerMsg {
+    Voice {
+        from: Uuid,
+        seq: u16,
+        near: bool,
+        data: Vec<u8>,
+    },
     Pong {
         client_time_us: u64,
         server_time_ms: u64,
@@ -652,6 +711,11 @@ impl BinWriter {
         self.u8(n as u8);
         self.0.extend_from_slice(&bytes[..n]);
     }
+    fn voice(&mut self, seq: u16, near: bool, data: &[u8]) {
+        self.u16(seq);
+        self.u8(near as u8);
+        self.0.extend_from_slice(data);
+    }
     fn world_env(&mut self, e: WorldEnvState) {
         self.u8(if e.valid { 1 } else { 0 });
         self.u8(e.hour);
@@ -672,6 +736,11 @@ impl BinWriter {
         self.i8(e.veh_seat);
         self.u32(e.ping_ms);
         self.vec3(e.vel);
+    }
+    /// Goes behind everything else in a datagram, where older versions do not look.
+    fn vehicle_number(&mut self, e: &PeerExtState) {
+        self.u64(e.veh_id);
+        self.u32(e.veh_claim);
     }
     fn net_player(&mut self, p: &NetPlayer) {
         self.uuid(p.id);
@@ -771,6 +840,13 @@ impl<'a> BinReader<'a> {
         let b = self.take(n)?;
         Ok(String::from_utf8_lossy(b).into_owned())
     }
+    /// The rest of the datagram is the sound.
+    fn voice(&mut self) -> anyhow::Result<(u16, bool, Vec<u8>)> {
+        let (seq, near) = (self.u16()?, self.u8()? != 0);
+        let data = self.take(self.buf.len() - self.pos)?;
+        anyhow::ensure!(!data.is_empty() && data.len() <= VOICE_MAX_BYTES, "bad voice size");
+        Ok((seq, near, data.to_vec()))
+    }
     fn world_env(&mut self) -> anyhow::Result<WorldEnvState> {
         Ok(WorldEnvState {
             valid: self.u8()? != 0,
@@ -794,7 +870,15 @@ impl<'a> BinReader<'a> {
             veh_seat: self.i8()?,
             ping_ms: self.u32()?,
             vel: self.vec3()?,
+            ..Default::default()
         })
+    }
+    /// Older versions do not send it.
+    fn vehicle_number(&mut self, e: &mut PeerExtState) -> anyhow::Result<()> {
+        if self.pos < self.buf.len() {
+            (e.veh_id, e.veh_claim) = (self.u64()?, self.u32()?);
+        }
+        Ok(())
     }
     fn net_player(&mut self) -> anyhow::Result<NetPlayer> {
         Ok(NetPlayer {
@@ -882,6 +966,7 @@ pub fn encode_udp_client(msg: &UdpClientMsg) -> Vec<u8> {
             if let Some(ev) = env {
                 w.world_env(*ev);
             }
+            w.vehicle_number(ext);
         }
         UdpClientMsg::Input {
             udp_token,
@@ -922,7 +1007,21 @@ pub fn encode_udp_client(msg: &UdpClientMsg) -> Vec<u8> {
             w.u16(*action_flags);
             w.opt_uuid(*target_peer);
         }
+        UdpClientMsg::Voice { udp_token, seq, near, data } => {
+            w.u8(0x05);
+            w.u128(*udp_token);
+            w.voice(*seq, *near, data);
+        }
     }
+    w.0
+}
+
+pub fn encode_udp_voice(from: Uuid, seq: u16, near: bool, data: &[u8]) -> Vec<u8> {
+    let mut w = BinWriter::with_cap(32 + data.len());
+    w.0.extend_from_slice(&UDP_MAGIC);
+    w.u8(0x83);
+    w.uuid(from);
+    w.voice(seq, near, data);
     w.0
 }
 
@@ -945,12 +1044,13 @@ pub fn decode_udp_client(buf: &[u8]) -> anyhow::Result<UdpClientMsg> {
             let heading = r.f32()?;
             let health = r.f32()?;
             let flags = r.u8()?;
-            let ext = r.peer_ext()?;
+            let mut ext = r.peer_ext()?;
             let env = if (flags & 4) != 0 {
                 Some(r.world_env()?)
             } else {
                 None
             };
+            r.vehicle_number(&mut ext)?;
             Ok(UdpClientMsg::State {
                 udp_token,
                 ack_tick,
@@ -988,6 +1088,10 @@ pub fn decode_udp_client(buf: &[u8]) -> anyhow::Result<UdpClientMsg> {
             action_flags: r.u16()?,
             target_peer: r.opt_uuid()?,
         }),
+        0x05 => {
+            let (seq, near, data) = r.voice()?;
+            Ok(UdpClientMsg::Voice { udp_token, seq, near, data })
+        }
         other => anyhow::bail!("unknown udp client op 0x{other:02x}"),
     }
 }
@@ -1003,17 +1107,17 @@ pub fn encode_udp_pong(client_time_us: u64, server_time_ms: u64) -> [u8; 21] {
 
 /// Encodes a 60Hz `Snapshot` into 1 or more fragmentation-free (`<= 1280` byte) UDP datagrams.
 pub fn encode_udp_snapshot_chunks(snap: &Snapshot) -> Vec<Vec<u8>> {
-    // Each NetPlayer <= 165B, each EntityState <= 95B, header = 28B
+    // Each NetPlayer <= 197B with its vehicle's number, each EntityState <= 95B, header = 30B
     let mut chunks: Vec<(Vec<NetPlayer>, Vec<EntityState>)> = Vec::new();
     let mut cur_p = Vec::new();
     let mut cur_e = Vec::new();
-    let mut cur_bytes = 28usize;
+    let mut cur_bytes = 30usize;
 
     for p in &snap.players {
-        let p_sz = 120 + p.name.len().min(64);
+        let p_sz = 133 + p.name.len().min(64);
         if (!cur_p.is_empty() || !cur_e.is_empty()) && cur_bytes + p_sz > UDP_MTU_SAFE_BYTES {
             chunks.push((std::mem::take(&mut cur_p), std::mem::take(&mut cur_e)));
-            cur_bytes = 28;
+            cur_bytes = 30;
         }
         cur_bytes += p_sz;
         cur_p.push(p.clone());
@@ -1022,7 +1126,7 @@ pub fn encode_udp_snapshot_chunks(snap: &Snapshot) -> Vec<Vec<u8>> {
         let e_sz = 96;
         if (!cur_p.is_empty() || !cur_e.is_empty()) && cur_bytes + e_sz > UDP_MTU_SAFE_BYTES {
             chunks.push((std::mem::take(&mut cur_p), std::mem::take(&mut cur_e)));
-            cur_bytes = 28;
+            cur_bytes = 30;
         }
         cur_bytes += e_sz;
         cur_e.push(e.clone());
@@ -1049,6 +1153,9 @@ pub fn encode_udp_snapshot_chunks(snap: &Snapshot) -> Vec<Vec<u8>> {
         w.u16(es.len() as u16);
         for e in &es {
             w.entity_state(e);
+        }
+        for p in &ps {
+            w.vehicle_number(&p.ext);
         }
         out.push(w.0);
     }
@@ -1082,6 +1189,9 @@ pub fn decode_udp_server(buf: &[u8]) -> anyhow::Result<UdpServerMsg> {
             for _ in 0..e_len {
                 entities.push(r.entity_state()?);
             }
+            for p in &mut players {
+                r.vehicle_number(&mut p.ext)?;
+            }
             Ok(UdpServerMsg::SnapshotChunk {
                 tick,
                 server_time_ms,
@@ -1091,6 +1201,11 @@ pub fn decode_udp_server(buf: &[u8]) -> anyhow::Result<UdpServerMsg> {
                 players,
                 entities,
             })
+        }
+        0x83 => {
+            let from = r.uuid()?;
+            let (seq, near, data) = r.voice()?;
+            Ok(UdpServerMsg::Voice { from, seq, near, data })
         }
         other => anyhow::bail!("unknown udp server op 0x{other:02x}"),
     }
@@ -1304,6 +1419,110 @@ mod tests {
         assert_eq!(total_e, 20);
     }
 
+    const VEHICLE_NUMBER_BYTES: usize = 12;
+
+    fn in_a_numbered_vehicle() -> PeerExtState {
+        PeerExtState {
+            veh_model: 0xFF88_4488,
+            veh_pos: Vec3 { x: 1.0, y: 2.0, z: 3.0 },
+            veh_seat: -1,
+            vel: Vec3 { x: 4.0, y: 5.0, z: 6.0 },
+            veh_id: 0x0123_4567_89AB_CDEF,
+            veh_claim: 7,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_vehicles_number_goes_behind_what_older_versions_read() {
+        for env in [None, Some(WorldEnvState { valid: true, hour: 17, minute: 45, weather: 9 })] {
+            let sent = encode_udp_client(&UdpClientMsg::State {
+                udp_token: 5,
+                ack_tick: 1,
+                seq: 2,
+                pos: Vec3::default(),
+                heading: 90.0,
+                health: 100.0,
+                in_vehicle: true,
+                aiming: false,
+                ext: in_a_numbered_vehicle(),
+                env,
+            });
+            let read = |buf: &[u8]| match decode_udp_client(buf).unwrap() {
+                UdpClientMsg::State { ext, env, .. } => (ext, env.map(|e| (e.hour, e.weather))),
+                _ => panic!("expected State"),
+            };
+            let (ext, got_env) = read(&sent);
+            assert_eq!((ext.veh_id, ext.veh_claim), (0x0123_4567_89AB_CDEF, 7));
+            assert_eq!(got_env, env.map(|e| (e.hour, e.weather)));
+            let (ext, got_env) = read(&sent[..sent.len() - VEHICLE_NUMBER_BYTES]);
+            assert_eq!((ext.veh_id, ext.veh_claim), (0, 0));
+            assert_eq!((ext.veh_model, ext.veh_seat, ext.vel.z), (0xFF88_4488, -1, 6.0));
+            assert_eq!(got_env, env.map(|e| (e.hour, e.weather)));
+            assert!(decode_udp_client(&sent[..sent.len() - 1]).is_err(), "half a number is a broken datagram");
+        }
+    }
+
+    #[test]
+    fn snapshots_carry_the_numbers_of_all_vehicles_and_still_fit() {
+        let player = |i: u32| NetPlayer {
+            id: Uuid::from_u128(u128::from(i) + 1),
+            name: "N".repeat(64),
+            q: QuantizedState::from_world(Vec3::default(), 0.0, 100.0, true, false),
+            last_input_seq: i,
+            ext: PeerExtState { veh_claim: i, ..in_a_numbered_vehicle() },
+        };
+        let npc = EntityState {
+            net_id: 9,
+            kind: EntityKind::Npc,
+            owner: Some(Uuid::nil()),
+            pos: Vec3::default(),
+            heading: 0.0,
+            health: 1.0,
+            max_health: 1.0,
+            model_hash: 1,
+            vel: Vec3::default(),
+            weapon_hash: 0,
+            action_flags: 0,
+            target_peer: Some(Uuid::nil()),
+        };
+        let snap = Snapshot {
+            tick: 1,
+            server_time_ms: 2,
+            players: (0..16).map(player).collect(),
+            entities: vec![npc; 5],
+            your_last_input_seq: 0,
+            world_env: WorldEnvState::default(),
+        };
+        let read = |buf: &[u8]| match decode_udp_server(buf).unwrap() {
+            UdpServerMsg::SnapshotChunk { players, entities, .. } => (players, entities.len()),
+            _ => panic!("expected SnapshotChunk"),
+        };
+        let (mut claims, mut npcs) = (Vec::new(), 0);
+        for sent in encode_udp_snapshot_chunks(&snap) {
+            assert!(sent.len() <= UDP_MTU_SAFE_BYTES, "{} bytes", sent.len());
+            let (players, entities) = read(&sent);
+            assert!(players.iter().all(|p| p.ext.veh_id == 0x0123_4567_89AB_CDEF));
+            let (old, old_entities) = read(&sent[..sent.len() - players.len() * VEHICLE_NUMBER_BYTES]);
+            assert_eq!((old.len(), old_entities), (players.len(), entities), "as from an older server");
+            assert!(old.iter().all(|p| p.ext.veh_id == 0 && p.ext.veh_model == 0xFF88_4488));
+            claims.extend(players.iter().map(|p| p.ext.veh_claim));
+            npcs += entities;
+        }
+        assert_eq!(claims, (0..16).collect::<Vec<_>>());
+        assert_eq!(npcs, 5);
+    }
+
+    #[test]
+    fn a_state_without_a_vehicle_number_is_still_read() {
+        let mut old = serde_json::to_value(in_a_numbered_vehicle()).unwrap();
+        for key in ["veh_id", "veh_claim"] {
+            assert!(old.as_object_mut().unwrap().remove(key).is_some());
+        }
+        let read: PeerExtState = serde_json::from_value(old).unwrap();
+        assert_eq!((read.veh_id, read.veh_claim, read.veh_seat), (0, 0, -1));
+    }
+
     #[test]
     fn a_bundle_without_pages_is_the_message_older_versions_know() {
         let old = r#"{"ClientResources":{"scripts":[]}}"#;
@@ -1312,6 +1531,16 @@ mod tests {
             decode::<ServerMsg>(old.as_bytes()).unwrap(),
             ServerMsg::ClientResources { ui, .. } if ui.is_empty()
         ));
+    }
+
+    #[test]
+    fn screen_colors_are_three_plain_colours_at_most() {
+        let of = |given: &[&str]| screen_colors(given.iter().copied());
+        assert_eq!(of(&["#12aBcd", " #000000 ", "#ffffff", "#111111"]), ["#12aBcd", "#000000", "#ffffff"]);
+        assert_eq!(of(&["", "#abc", "#ffffff"]), ["", "", "#ffffff"]);
+        for bad in ["", "red", "#fff", "#12345g", "#1234567", "123456", "#١٢٣", "#fff;}*{", "##12345"] {
+            assert!(of(&[bad]).is_empty(), "{bad}");
+        }
     }
 
     #[test]

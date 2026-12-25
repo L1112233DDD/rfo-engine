@@ -1,0 +1,4 @@
+name = "voice_chat"
+description = "Voice Chat Between Players: Talk Key, Who Is Speaking, Settings Page"
+server_scripts = ["server/main.lua"]
+client_scripts = ["client/voice.lua"]
